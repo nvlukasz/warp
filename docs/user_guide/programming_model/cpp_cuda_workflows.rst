@@ -476,6 +476,53 @@ discarding earlier settings:
         module=kernel.module,
     )
 
+Virtual CUDA Headers
+~~~~~~~~~~~~~~~~~~~~
+
+An addon can supply in-memory headers to NVRTC without changing the compiler
+configuration of other modules:
+
+.. code:: python
+
+    addon_options = wp.ModuleBuildOptions(
+        extra_cuda_headers={
+            "my_addon/config.h": "#define ADDON_SCALE 2\n",
+            "my_addon/operations.h": (
+                '#include "my_addon/config.h"\n'
+                "CUDA_CALLABLE int addon_scale(int x) { return x * ADDON_SCALE; }\n"
+            ),
+        },
+        extra_cuda_preamble='#include "my_addon/operations.h"',
+    )
+    wp.set_module_options({"extra_build_options": addon_options}, module=kernel.module)
+
+NVRTC searches these virtual names before the configured include directories.
+Names are relative, slash-separated include paths; absolute paths, empty path
+components, ``.`` and ``..`` components, and embedded NUL characters are rejected.
+Warp hashes both names and complete source strings, including headers reached
+transitively, and includes that identity in NVRTC's precompiled-header matching.
+Reapply the options after changing header contents. When composing options with
+``merged()``, identical definitions are shared and conflicting definitions of
+the same include name raise ``ValueError``.
+
+This mechanism lets a framework provide an explicit compatibility facade for
+mixed headers that mention unused host types. Warp does not replace standard
+headers globally or provide a complete host standard library for device code.
+An addon owns its compatibility declarations and their supported subset; it must
+not substitute empty types for objects whose layout or behavior a kernel uses.
+For device standard-library operations, prefer supported ``cuda::std`` facilities
+from libcu++, adding the corresponding Toolkit/CCCL include directories explicitly.
+NVRTC still rejects unsupported host-only code, including explicitly ``__host__``
+functions, even when they are not called. Separate such declarations or guard them
+for ``__CUDACC_RTC__`` in the framework's headers rather than changing their
+execution-space annotations.
+
+``extra_cuda_headers`` is CUDA-only and requires NVRTC. CPU modules use their
+own include directories and preamble, so a CUDA compatibility facade cannot
+replace a CPU header. AOT compilation and binary-only graph export work normally;
+portable graph export with ``source_fallback=True`` rejects modules requiring
+virtual headers because the capture format does not embed them.
+
 External Native Value Types
 ---------------------------
 

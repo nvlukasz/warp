@@ -4932,6 +4932,9 @@ size_t wp_cuda_compile_program(
     const char* include_dir,
     int num_cuda_include_dirs,
     const char** cuda_include_dirs,
+    int num_cuda_headers,
+    const char** cuda_header_names,
+    const char** cuda_header_sources,
     bool debug,
     int optimization_level,
     bool verbose,
@@ -5050,9 +5053,9 @@ size_t wp_cuda_compile_program(
         &prog,  // prog
         cuda_src,  // buffer
         program_name,  // name
-        0,  // numHeaders
-        NULL,  // headers
-        NULL
+        num_cuda_headers,  // numHeaders
+        cuda_header_sources,  // headers
+        cuda_header_names
     );  // includeNames
 
     if (!check_nvrtc(res))

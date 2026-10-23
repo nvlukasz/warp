@@ -215,6 +215,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestOptimExamples,
     )
     from warp.tests.test_external_build import TestExternalBuild
+    from warp.tests.test_external_headers import TestExternalHeaders
     from warp.tests.test_external_namespaces import TestExternalNamespaces
     from warp.tests.test_external_native_values import TestExternalNativeValues
     from warp.tests.test_fabricarray import TestFabricArray
@@ -392,6 +393,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestExternalBuild,
         TestExternalNamespaces,
         TestExternalNativeValues,
+        TestExternalHeaders,
         TestCoreExamples,
         TestGeometryExamples,
         TestOptimExamples,

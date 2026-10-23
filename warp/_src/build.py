@@ -80,6 +80,7 @@ def build_cuda(
     llvm_cuda=False,
     use_precompiled_headers=True,
     extra_include_dirs=(),
+    extra_headers=(),
 ) -> None:
     with open(cu_path, "rb") as src_file:
         src = src_file.read()
@@ -94,6 +95,10 @@ def build_cuda(
     output_path = output_path.encode("utf-8")
 
     if llvm_cuda:
+        if extra_headers:
+            raise ValueError(
+                "extra_cuda_headers requires the NVRTC backend; LLVM CUDA does not support virtual headers"
+            )
         err = warp._src.context.runtime.llvm.wp_compile_cuda(
             src, cu_path_bytes, inc_path, num_cuda_include_dirs, cuda_include_dirs, output_path, False
         )
@@ -115,6 +120,9 @@ def build_cuda(
         # isolated between threads and processes to avoid .pch races.
         pch_dir_bytes = pch_dir.encode("utf-8") if pch_dir else None
         arch_suffix_bytes = arch_suffix.encode("utf-8")
+        num_headers = len(extra_headers)
+        header_names = (ctypes.c_char_p * num_headers)(*[name.encode("utf-8") for name, _ in extra_headers])
+        header_sources = (ctypes.c_char_p * num_headers)(*[source.encode("utf-8") for _, source in extra_headers])
         err = warp._src.context.runtime.core.wp_cuda_compile_program(
             src,
             program_name_bytes,
@@ -123,6 +131,9 @@ def build_cuda(
             inc_path,
             num_cuda_include_dirs,
             cuda_include_dirs,
+            num_headers,
+            header_names,
+            header_sources,
             config == "debug",
             optimization_level,
             warp.config.log_level <= LOG_DEBUG,

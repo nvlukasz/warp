@@ -2894,6 +2894,29 @@ def _normalize_extra_preamble(preamble: str) -> str:
     return preamble
 
 
+def _validate_cuda_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """Copy and validate an NVRTC virtual include namespace."""
+    if headers is None:
+        return {}
+    if not isinstance(headers, Mapping):
+        raise TypeError("extra_cuda_headers must be a mapping of include names to source strings")
+    result = {}
+    for name, source in headers.items():
+        if not isinstance(name, str) or not isinstance(source, str):
+            raise TypeError("extra_cuda_headers keys and values must be strings")
+        # Use portable, unambiguous include names, independent of host path syntax.
+        if (
+            not name
+            or any(c in name for c in '\\:\0\r\n"<>')
+            or any(part in ("", ".", "..") for part in name.split("/"))
+        ):
+            raise ValueError(f"Invalid extra_cuda_headers include name: {name!r}")
+        if "\0" in source:
+            raise ValueError(f"extra_cuda_headers source for {name!r} must not contain NUL characters")
+        result[name] = source
+    return result
+
+
 class ModuleBuildOptions:
     """Extra build options for a Warp module.
 
@@ -2923,6 +2946,11 @@ class ModuleBuildOptions:
         extra_cpu_preamble: Extra CPU source inserted after Warp's headers and
             before codegen-only cast macros and the generated code, so it may
             use Warp's public macros and ordinary C++ casts.
+        extra_cuda_headers: Virtual include names mapped to CUDA source strings.
+            NVRTC searches these before include directories. Names must be
+            relative slash-separated paths without empty, dot, or parent
+            components. Names and complete contents are hashed automatically.
+            This option affects CUDA modules only and requires the NVRTC backend.
         extra_build_dependencies: Files whose contents are hashed into the
             module hash. Each entry must be an absolute path to an existing
             file. Contents are re-read when the module hash is recomputed
@@ -2937,6 +2965,7 @@ class ModuleBuildOptions:
         extra_cpu_include_dirs: Sequence[str | os.PathLike[str]] | None = None,
         extra_cuda_preamble: str = "",
         extra_cpu_preamble: str = "",
+        extra_cuda_headers: Mapping[str, str] | None = None,
         extra_build_dependencies: Sequence[str | os.PathLike[str]] | None = None,
     ):
         if not isinstance(extra_cuda_preamble, str):
@@ -2947,6 +2976,7 @@ class ModuleBuildOptions:
         self.extra_cpu_include_dirs = list(extra_cpu_include_dirs) if extra_cpu_include_dirs is not None else []
         self.extra_cuda_preamble = extra_cuda_preamble
         self.extra_cpu_preamble = extra_cpu_preamble
+        self.extra_cuda_headers = _validate_cuda_headers(extra_cuda_headers)
         self.extra_build_dependencies = list(extra_build_dependencies) if extra_build_dependencies is not None else []
 
     def merged(self, *others: ModuleBuildOptions) -> ModuleBuildOptions:
@@ -2954,7 +2984,8 @@ class ModuleBuildOptions:
 
         Include directories and dependencies retain their first occurrence.
         Preambles are concatenated in argument order with a newline between
-        non-empty values.
+        non-empty values. Virtual CUDA headers with the same name must have
+        identical contents; conflicting definitions raise :class:`ValueError`.
 
         Args:
             *others: Additional build options to append.
@@ -2983,6 +3014,7 @@ class ModuleBuildOptions:
         cuda_preamble = self.extra_cuda_preamble
         cpu_preamble = self.extra_cpu_preamble
         dependencies = list(self.extra_build_dependencies)
+        cuda_headers = _validate_cuda_headers(self.extra_cuda_headers)
 
         for other in others:
             if not isinstance(other, ModuleBuildOptions):
@@ -2992,6 +3024,10 @@ class ModuleBuildOptions:
             cuda_preamble = append_preamble(cuda_preamble, other.extra_cuda_preamble)
             cpu_preamble = append_preamble(cpu_preamble, other.extra_cpu_preamble)
             append_unique(dependencies, other.extra_build_dependencies)
+            for name, source in _validate_cuda_headers(other.extra_cuda_headers).items():
+                if name in cuda_headers and cuda_headers[name] != source:
+                    raise ValueError(f"Conflicting extra_cuda_headers definitions for {name!r}")
+                cuda_headers[name] = source
 
         return ModuleBuildOptions(
             extra_cuda_include_dirs=cuda_include_dirs,
@@ -2999,6 +3035,7 @@ class ModuleBuildOptions:
             extra_cuda_preamble=cuda_preamble,
             extra_cpu_preamble=cpu_preamble,
             extra_build_dependencies=dependencies,
+            extra_cuda_headers=cuda_headers,
         )
 
 
@@ -4121,6 +4158,12 @@ class ModuleBuilder:
             module_header = warp._src.codegen.cuda_module_header.format(block_dim=self.options["block_dim"])
 
         source = type_defines + module_header + extra_preamble + warp._src.codegen.codegen_cast_macros + source
+        if device == "cuda" and self.options.get("extra_cuda_headers"):
+            # NVRTC PCH matching checks the initial preprocessor directives, but
+            # not virtual header contents. Make that content identity explicit
+            # before the first include, so modules cannot reuse stale headers.
+            header_hash = hashlib.sha256(json.dumps(self.options["extra_cuda_headers"]).encode("utf-8")).hexdigest()
+            source = f'#define WP_EXTERNAL_CUDA_HEADERS_HASH "{header_hash}"\n' + source
 
         return source
 
@@ -4573,6 +4616,9 @@ class Module:
         )
         options["extra_cuda_preamble"] = _normalize_extra_preamble(extra_build_options.extra_cuda_preamble)
         options["extra_cpu_preamble"] = _normalize_extra_preamble(extra_build_options.extra_cpu_preamble)
+        options["extra_cuda_headers"] = tuple(
+            sorted(_validate_cuda_headers(extra_build_options.extra_cuda_headers).items())
+        )
         options["extra_build_dependencies"] = _resolve_build_dependencies(extra_build_options.extra_build_dependencies)
 
         # Resolve None-means-autodetect for enable_tiles_in_stack_memory
@@ -4991,6 +5037,8 @@ class Module:
             # source/options before this load. Current options cannot verify them.
             # The live option names the binary, so check it as well as the frozen one.
             fallback_reason = "unverified_binary"
+        elif options["extra_cuda_headers"]:
+            fallback_reason = "external_headers"
         elif options["extra_cuda_include_dirs"]:
             fallback_reason = "external_includes"
         elif options["llvm_cuda"]:
@@ -5273,6 +5321,7 @@ class Module:
                         llvm_cuda=options["llvm_cuda"],
                         use_precompiled_headers=options["use_precompiled_headers"],
                         extra_include_dirs=options["extra_cuda_include_dirs"],
+                        extra_headers=options["extra_cuda_headers"],
                     )
 
         except Exception as e:
@@ -8678,6 +8727,9 @@ class Runtime:
                 ctypes.c_char_p,  # include_dir
                 ctypes.c_int,  # num_cuda_include_dirs
                 ctypes.POINTER(ctypes.c_char_p),  # cuda include dirs
+                ctypes.c_int,  # num_cuda_headers
+                ctypes.POINTER(ctypes.c_char_p),  # cuda_header_names
+                ctypes.POINTER(ctypes.c_char_p),  # cuda_header_sources
                 ctypes.c_bool,  # debug
                 ctypes.c_int,  # optimization_level
                 ctypes.c_bool,  # verbose
@@ -14765,6 +14817,7 @@ def _apic_prepare_cuda_source(info: dict):
         reasons.append(
             {
                 "external_includes": "external CUDA includes are required",
+                "external_headers": "virtual CUDA headers are required and are not embedded in portable captures",
                 "llvm_cuda": "the module used the LLVM CUDA backend",
                 "unverified_binary": (
                     "the binary's source compile recipe cannot be verified because the module uses "
