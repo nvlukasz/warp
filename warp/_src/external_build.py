@@ -8,6 +8,7 @@ import hashlib as _hashlib
 import re as _re
 from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass as _dataclass
+from types import ModuleType as _ModuleType
 
 from warp._src.context import Function as _Function
 from warp._src.context import add_builtin as _add_builtin
@@ -87,14 +88,16 @@ def add_builtin(
     native_name: str | None = None,
     is_differentiable: bool = False,
     adjoint_uses_forward_output: bool = False,
+    scope: str | _ModuleType | None = None,
     doc: str = "",
 ) -> _Function:
     """Register an external C++ function for use in Warp kernels.
 
     Experimental: this API may change without deprecation in future releases.
 
-    The registered function is available in kernels as ``wp.<name>`` or through
-    the returned function handle. Calling it directly from Python is not supported.
+    Export the returned function handle from an ordinary Python module to call
+    it in kernels. With no ``scope``, the function is also available as
+    ``wp.<name>`` in kernels. Calling it directly from Python is not supported.
     Overloads must differ in their parameter types or the order of those types.
     Changing only parameter names, return types, or reference qualifiers does
     not distinguish overloads. Exact duplicate registrations return the existing handle.
@@ -131,6 +134,10 @@ def add_builtin(
                 void adj_root(float x, float& adj_x, float adj_result);
                 // True
                 void adj_root(float x, float result, float& adj_x, float adj_result);
+        scope: Python module or dotted module name identifying the addon.
+            Functions with the same name in different scopes are independent.
+            This does not set the C++ namespace or configure compiler inputs.
+            Omit for the global Warp kernel namespace.
         doc: Description of the function.
 
     Returns:
@@ -138,6 +145,14 @@ def add_builtin(
     """
     if not isinstance(name, str) or not name.isidentifier():
         raise ValueError(f"name must be a valid Python identifier, got {name!r}")
+    if isinstance(scope, _ModuleType):
+        scope = scope.__name__
+    if scope is not None and (
+        not isinstance(scope, str) or not scope or not all(part.isidentifier() for part in scope.split("."))
+    ):
+        raise ValueError(f"scope must be a Python module or dotted module name, got {scope!r}")
+    registration_key = name if scope is None else f"{scope}.{name}"
+
     if input_types is None:
         input_types = {}
     if not isinstance(input_types, _Mapping):
@@ -169,7 +184,7 @@ def add_builtin(
     namespace, native_func = _split_native_name(native_name)
     external_contract = (signature, namespace, native_func, is_differentiable, adjoint_uses_forward_output)
 
-    existing = _builtin_functions.get(name)
+    existing = _builtin_functions.get(registration_key)
     if existing is not None:
         for overload in existing.overloads:
             overload_signature = _signature_contract(overload.input_types, overload.value_type)
@@ -187,12 +202,12 @@ def add_builtin(
                     existing._has_external_builtin_contract = True
                     return existing
                 raise RuntimeError(
-                    f"Cannot register conflicting external builtin overload '{name}' "
+                    f"Cannot register conflicting external builtin overload '{registration_key}' "
                     f"with input types {canonical_input_types!r}"
                 )
 
     _add_builtin(
-        name,
+        registration_key,
         input_types=canonical_input_types,
         value_type=canonical_value_type,
         doc=doc,
@@ -203,7 +218,7 @@ def add_builtin(
         require_original_output_arg=adjoint_uses_forward_output,
         native_func=native_func,
     )
-    function = _builtin_functions[name]
+    function = _builtin_functions[registration_key]
     for overload in function.overloads:
         if (
             _signature_contract(overload.input_types, overload.value_type) == signature

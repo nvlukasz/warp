@@ -1550,7 +1550,7 @@ def resolve_callable_arg_target(adj, arg_node, callable_arg_values=None):
         if callable_func is not None:
             return callable_func
 
-    callable_func, _ = adj.resolve_static_expression(arg_node, eval_types=False)
+    callable_func, _ = adj.resolve_reference_expression(arg_node)
     return callable_func
 
 
@@ -1566,18 +1566,21 @@ def resolve_call_arg_type(adj, arg_node, callable_arg_values=None):
             if callable_func is not None:
                 return get_arg_type(callable_func)
 
-        symbol = adj.symbols.get(arg_node.id)
-        if symbol is not None:
-            return get_arg_type(symbol)
+        # Generated local symbols appear only after a build. Using them here
+        # would narrow callable-default candidates and change the content hash
+        # across compilation. Declared parameter types are stable; leave local
+        # expression types unresolved until ordinary code generation.
+        if arg_node.id in adj.arg_types:
+            return get_arg_type(adj.arg_types[arg_node.id])
 
-        obj = adj.resolve_external_reference(arg_node.id)
+        obj, _ = adj.resolve_reference_expression(arg_node)
         if obj is not None:
             return get_arg_type(obj)
 
         return _UNRESOLVED_CALL_ARG
 
     if isinstance(arg_node, ast.Attribute):
-        obj, _ = adj.resolve_static_expression(arg_node, eval_types=False)
+        obj, _ = adj.resolve_reference_expression(arg_node)
         if obj is not None:
             return get_arg_type(obj)
 
@@ -1651,7 +1654,7 @@ def resolve_grad_call_reference_func(adj, func_node, callable_arg_values=None):
     if not isinstance(func_node, ast.Call) or len(func_node.args) != 1 or func_node.keywords:
         return None
 
-    grad_func, _ = adj.resolve_static_expression(func_node.func, eval_types=False)
+    grad_func, _ = adj.resolve_reference_expression(func_node.func)
     if not adj.is_grad_expression(grad_func):
         return None
 
@@ -1668,7 +1671,7 @@ def resolve_reference_call_func(adj, call_node, callable_arg_values=None):
     if callable_arg_values is None:
         callable_arg_values = {}
 
-    func, path = adj.resolve_static_expression(call_node.func, eval_types=False)
+    func, path = adj.resolve_reference_expression(call_node.func)
     if path and not isinstance(func, warp._src.context.Function):
         attr = path[-1]
         if func is warp:
@@ -1711,7 +1714,7 @@ def resolve_reference_tid_aliases(adj, local_variables) -> frozenset[str]:
                 if isinstance(value_node, ast.Name) and value_node.id in local_variables:
                     aliases_by_source.setdefault(value_node.id, set()).add(name)
                 else:
-                    func, path = adj.resolve_static_expression(value_node, eval_types=False)
+                    func, path = adj.resolve_reference_expression(value_node)
                     if path and func is warp:
                         func = warp._src.context.builtin_functions.get(path[-1])
 
@@ -1990,22 +1993,21 @@ class _TreeSyntax:
     __slots__ = ("assigned_name_ids", "assignment_call_dims", "assignment_call_name_ids", "reference_nodes")
 
     def __init__(self, tree):
-        self.reference_nodes = tuple(iter_ast_nodes_of_types(tree, ast.Name, ast.Attribute, ast.Call, ast.Assign))
+        # Decorators and annotations are evaluated by Python at declaration;
+        # only the function body contains executable kernel references.
+        body = ast.Module(body=tree.body[0].body, type_ignores=[])
+        self.reference_nodes = tuple(iter_ast_nodes_of_types(body, ast.Name, ast.Attribute, ast.Call, ast.Assign))
         names = set()
         # Unpacking arity of direct assignment calls, for ``wp.tid()`` dimension inference, and
         # their bare callee names, so ``get_references()`` only resolves tid aliases when needed.
         call_dims = {}
         call_name_ids = set()
         for node in self.reference_nodes:
+            # Include loop targets and other stores, not just assignments.
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                names.add(node.id)
             if not isinstance(node, ast.Assign):
                 continue
-            pending = list(node.targets)
-            while pending:
-                target = pending.pop()
-                if isinstance(target, ast.Name):
-                    names.add(target.id)
-                elif isinstance(target, (ast.Tuple, ast.List)):
-                    pending.extend(target.elts)
             if isinstance(node.value, ast.Call):
                 target = node.targets[0]
                 call_dims[node.value] = len(target.elts) if isinstance(target, ast.Tuple) else 1
@@ -2088,6 +2090,15 @@ class LtoDispatchOptions(Mapping):
 
     def __len__(self) -> int:
         return len(self._options)
+
+
+class _AdjointReferences(NamedTuple):
+    """References contributing to content identity and whether all external names resolved."""
+
+    constants: dict[str, Any]
+    types: dict[Any, Any]
+    functions: dict[Any, Any]
+    is_complete: bool
 
 
 class Adjoint:
@@ -7036,12 +7047,15 @@ class Adjoint:
 
     # helper to evaluate expressions of the form
     # obj1.obj2.obj3.attr in the function's global scope
-    def resolve_path(adj, path):
-        if len(path) == 0:
+    def resolve_path(adj, path, *, allow_missing_attribute=True):
+        """Resolve a codegen expression unless a generated local shadows its root."""
+        if path and path[0] in adj.symbols:
             return None
+        return adj.resolve_external_path(path, allow_missing_attribute=allow_missing_attribute)
 
-        # if root is overshadowed by local symbols, bail out
-        if path[0] in adj.symbols:
+    def resolve_external_path(adj, path, *, allow_missing_attribute=True):
+        """Resolve source globals/closures independently of generated SSA symbols."""
+        if not path:
             return None
 
         # look up in closure/global variables
@@ -7059,7 +7073,7 @@ class Adjoint:
             for i in range(1, len(path)):
                 if hasattr(expr, path[i]):
                     expr = getattr(expr, path[i])
-                elif i < len(path) - 1:
+                elif not allow_missing_attribute or i < len(path) - 1:
                     # Intermediate attribute doesn't exist - path is invalid.
                     # Only the last element is allowed to be missing (e.g., for builtin functions
                     # like wp.tid() where 'tid' is not an attribute of the warp module but is
@@ -7492,6 +7506,21 @@ class Adjoint:
 
         return None, path
 
+    def resolve_reference_expression(adj, node):
+        """Resolve source references using syntactic scope, never generated SSA state."""
+        path = []
+        while isinstance(node, ast.Attribute):
+            path.append(node.attr)
+            node = node.value
+        path.reverse()
+        if isinstance(node, ast.Name):
+            path.insert(0, node.id)
+            if hasattr(node, "warp_func"):
+                return node.warp_func, path
+            if node.id not in adj.arg_types and node.id not in adj.syntax().assigned_name_ids:
+                return adj.resolve_external_path(path), path
+        return None, path
+
     def resolve_external_reference(adj, name: str):
         return resolve_closure_or_global(adj.func, name)
 
@@ -7531,8 +7560,12 @@ class Adjoint:
                 adj._syntax = shared.syntax
         return adj._syntax
 
-    def get_references(adj) -> tuple[dict[str, Any], dict[Any, Any], dict[warp._src.context.Function, Any]]:
-        """Traverse ``adj.tree`` for referenced constants, types, and user-defined functions.
+    def get_references(adj) -> _AdjointReferences:
+        """Collect content references and report whether external identity is complete.
+
+        Missing globals/attributes and unregistered native values remain unresolved;
+        runtime locals are left for codegen. An incomplete result must not be used
+        to intern a unique kernel or select a persistent compiled artifact.
 
         As a side effect, also sets ``adj.kernel_dim`` (the thread-grid dimension inferred from
         ``wp.tid()``) and ``adj.tid_extent_limit_candidate``. They are folded into this
@@ -7546,6 +7579,12 @@ class Adjoint:
         # local call target as an unrelated global before visiting its assignment.
         syntax = adj.syntax()
         local_variables = syntax.assigned_name_ids
+        # Runtime arguments and loop variables are resolved by codegen, not by
+        # looking up globals. Missing external names keep the content identity
+        # provisional until imports/registration have finished or codegen has
+        # established that the expression is unreachable.
+        runtime_names = local_variables | adj.arg_types.keys()
+        is_complete = True
 
         constants: dict[str, Any] = {}
         types: dict[Struct | type, Any] = {}
@@ -7560,14 +7599,37 @@ class Adjoint:
         callable_arg_values = getattr(adj, "callable_arg_values", None) or {}
         # Shared single traversal (see syntax()); resolved here at hash time.
         for node in syntax.reference_nodes:
-            if isinstance(node, ast.Name) and node.id not in local_variables:
+            if isinstance(node, (ast.Name, ast.Attribute)):
+                path = []
+                root = node
+                while isinstance(root, ast.Attribute):
+                    path.append(root.attr)
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id not in runtime_names and not hasattr(root, "warp_func"):
+                    path.append(root.id)
+                    path.reverse()
+                    value = adj.resolve_external_path(path, allow_missing_attribute=False)
+                    # Warp builtins need not be exported as Python attributes.
+                    if value is None and len(path) > 1 and adj.resolve_external_path(path[:-1]) is warp:
+                        # ``wp.adjoint[x]`` is compiler syntax, not a Python
+                        # attribute that an addon must register.
+                        value = warp if path[-1] == "adjoint" else warp._src.context.builtin_functions.get(path[-1])
+                    native_type = type(value) if isinstance(value, ctypes.Structure) else value
+                    unregistered_native = (
+                        isinstance(native_type, type)
+                        and issubclass(native_type, ctypes.Structure)
+                        and not warp._src.types.is_native_type(native_type)
+                    )
+                    is_complete &= value is not None and not unregistered_native
+
+            if isinstance(node, ast.Name) and node.id not in runtime_names:
                 # look up in closure/global variables
                 obj = adj.resolve_external_reference(node.id)
                 if warp._src.types.is_value(obj):
                     constants[node.id] = obj
 
             elif isinstance(node, ast.Attribute):
-                obj, path = adj.resolve_static_expression(node, eval_types=False)
+                obj, path = adj.resolve_reference_expression(node)
                 if warp._src.types.is_value(obj):
                     constants[".".join(path)] = obj
 
@@ -7611,7 +7673,7 @@ class Adjoint:
                 # hash. Register each bound function explicitly to keep the hash sound.
                 rhs_nodes = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
                 for rhs_node in rhs_nodes:
-                    rhs_func, path = adj.resolve_static_expression(rhs_node, eval_types=False)
+                    rhs_func, path = adj.resolve_reference_expression(rhs_node)
                     if path and rhs_func is warp:
                         rhs_func = warp._src.context.builtin_functions.get(path[-1])
                     if isinstance(rhs_func, warp._src.context.Function) and (
@@ -7625,7 +7687,7 @@ class Adjoint:
         # aliases or transformer-generated calls, and only launch extents above
         # the coordinate limit pay for metadata-only code generation.
         adj.tid_extent_limit_candidate = _TID_MAX_EXTENT
-        return constants, types, functions
+        return _AdjointReferences(constants, types, functions, is_complete)
 
 
 def _builtin_affects_module_hash(func) -> bool:

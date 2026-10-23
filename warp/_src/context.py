@@ -2199,15 +2199,12 @@ def kernel(
         # the hash, then check if a matching module already exists. If reuse occurs,
         # the temporary objects are discarded and the existing kernel is returned.
         if module == "unique":
-            # Compute the module hash and create a unique name.
-            # Use get_module_hash() to ensure deferred static expressions are
-            # resolved before hashing, and to cache the hasher (reused below
-            # for generic kernel disambiguation).
-            #
-            # For non-generic kernels (and generic kernels with instantiated
-            # overloads), module_hash already includes deep kernel content via
-            # ModuleHasher (adjoint + referenced functions/types/constants).
-            module_hash = m.get_module_hash()
+            # Intern declarations only after their referenced functions, types,
+            # and constants define a complete content identity. An unresolved
+            # declaration keeps its own kernel until imports/registration finish.
+            block_dim = m.options["block_dim"]
+            hasher = m._compute_module_hasher(block_dim)
+            module_hash = hasher.get_hash()
 
             # A generic kernel may have no overloads at declaration time, so ModuleHasher folds no
             # kernel content into module_hash; two such kernels differing only in a closure-captured
@@ -2215,18 +2212,24 @@ def kernel(
             # name. Salt the name with the kernel's identity to disambiguate; reusing the same values
             # keeps the salt stable so cache/module reuse still works.
             if k.is_generic and len(k.overloads) == 0:
-                block_dim = m.options["block_dim"]
-                # The hasher was already cached by get_module_hash() above.
-                hasher = m.hashers[block_dim]
-
                 ch = hashlib.sha256()
                 ch.update(module_hash)
                 hasher._hash_kernel_identity(ch, k)
                 module_hash = ch.digest()
+                if hasher.has_unresolved_static_expressions:
+                    hasher.is_complete = False
 
             # module_hash may have been salted above for generic kernels with
             # closure-captured functions; use the final value for naming.
-            k.module.name = f"{k.key}_{module_hash.hex()[:8]}"
+            if hasher.is_complete:
+                k.module.name = f"{k.key}_{module_hash.hex()[:8]}"
+                m._publish_module_hasher(block_dim, hasher, m.resolve_options(warp.config, block_dim=block_dim))
+            else:
+                # A declaration is not a content identity until its external
+                # references resolve. Never discard a different closure here.
+                # Replace this temporary name before any persistent cache lookup.
+                k.module.name = f"{k.key}_pending_{id(m):x}"
+                m._pending_unique_kernel = k.key
 
             # Check if we've already created a module with this name
             # This can happen when the same kernel is compiled for multiple devices
@@ -3179,7 +3182,7 @@ def _verify_library_version(lib, library_name: str, version_symbol: str, expecte
 # using get_hash().  In addition, the ModuleHasher takes care of filtering out
 # duplicate kernels for codegen (see get_unique_kernels()).
 class ModuleHasher:
-    def __init__(self, kernels, options):
+    def __init__(self, kernels, options, *, resolved_call_graph=False):
         # Hashing another block-size variant can change the shared Kernel.hash
         # (e.g. when deferred statics depend on tile lengths). Preserve this
         # variant's hashes so executables can resolve their own compiled symbols.
@@ -3191,6 +3194,9 @@ class ModuleHasher:
 
         # avoid recursive spiral of doom (e.g., function calling an overload of itself)
         self.functions_in_progress = set()
+        self.is_complete = True
+        self.has_unresolved_static_expressions = False
+        self.resolved_call_graph = resolved_call_graph
 
         # all unique kernels for codegen, filtered by hash
         self.unique_kernels = {}  # (hash: kernel)
@@ -3275,6 +3281,23 @@ class ModuleHasher:
             ch.update(bytes(f"{opt}:{kernel.options[opt]}", "utf-8"))
         ch.update(self.hash_adjoint(kernel.adj))
         ch.update(self._hash_kernel_return_annotation(kernel))
+        if self.resolved_call_graph:
+            ch.update(self.hash_resolved_callees(kernel.adj))
+
+    def hash_resolved_callees(self, adj) -> bytes:
+        """Hash concrete callees after codegen resolves runtime-dependent references."""
+        pending = list(adj.called_user_functions)
+        seen = set()
+        digests = set()
+        while pending:
+            function = pending.pop()
+            if function in seen:
+                continue
+            seen.add(function)
+            digests.add(self.hash_adjoint(function.adj))
+            pending.extend(function.adj.called_user_functions)
+            pending.extend(custom for custom in (function.custom_grad_func, function.custom_replay_func) if custom)
+        return hashlib.sha256(b"".join(sorted(digests))).digest()
 
     @staticmethod
     def _hash_kernel_return_annotation(kernel: Kernel) -> bytes:
@@ -3412,7 +3435,12 @@ class ModuleHasher:
         # dicts, custom classes) captured by closures are not included in the hash.
         # Users should wrap such values with wp.static() to make them visible.
         # find referenced constants, types, and functions
-        constants, types, functions = adj.get_references()
+        references = adj.get_references()
+        constants = references.constants
+        types = references.types
+        functions = references.functions
+        self.is_complete &= references.is_complete or self.resolved_call_graph
+        self.has_unresolved_static_expressions |= adj.has_unresolved_static_expressions
 
         # hash referenced constants
         for name, value in constants.items():
@@ -3480,7 +3508,7 @@ class ModuleHasher:
 
 
 class ModuleBuilder:
-    def __init__(self, module, options, hasher=None, *, target: str | None = None):
+    def __init__(self, module, options, hasher=None, *, target: str | None = None, deduplicate_kernels=True):
         # None means backend-neutral analysis, such as resolving deferred wp.static() expressions.
         self.target = target
         self.options = options
@@ -3494,7 +3522,7 @@ class ModuleBuilder:
         for kernel_hash, kernel in hasher.unique_kernels.items():
             kernel.hash = kernel_hash
 
-        self.kernels = hasher.get_unique_kernels()
+        self.kernels = hasher.get_unique_kernels() if deduplicate_kernels else tuple(hasher.kernel_hashes)
 
         # Whether the LTO-backed builtins that functions call get their adjoint LTOs, see lto_enable_backward().
         # A builder without kernels only serves to infer types.
@@ -4358,12 +4386,10 @@ class Module:
         # is retained and later reloaded with the same hash.
         self.cpu_exec_id = 0
 
-        # Indicates whether the module has functions or kernels with unresolved static expressions.
-        self.has_unresolved_static_expressions = False
-
         # Set while a module="unique" module awaits its dedup decision: the dependency scan
         # runs only if the module is kept, so a duplicate never creates edges to detach.
         self.defer_reference_scan = False
+        self._pending_unique_kernel = None
 
         self.options = {
             "max_unroll": warp.config.max_unroll,
@@ -4510,10 +4536,6 @@ class Module:
         # track all kernel objects, even if they are duplicates
         self._live_kernels.add(kernel)
 
-        # Check for unresolved static expressions in the kernel.
-        if kernel.adj.has_unresolved_static_expressions:
-            self.has_unresolved_static_expressions = True
-
         if not self.defer_reference_scan:
             self._find_references(kernel.adj)
 
@@ -4573,10 +4595,6 @@ class Module:
                             if v.generic_parent == old_generic:
                                 del func_existing.user_overloads[k]
                 func_existing.add_overload(func)
-
-        # Check for unresolved static expressions in the function.
-        if func.adj.has_unresolved_static_expressions:
-            self.has_unresolved_static_expressions = True
 
         self._find_references(func.adj)
 
@@ -4677,7 +4695,7 @@ class Module:
                 rhs_nodes = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
                 for rhs_node in rhs_nodes:
                     try:
-                        rhs_func, _ = adj.resolve_static_expression(rhs_node, eval_types=False)
+                        rhs_func, _ = adj.resolve_reference_expression(rhs_node)
                         if isinstance(rhs_func, warp._src.context.Function) and rhs_func.module is not None:
                             add_ref(rhs_func.module)
                     except Exception:
@@ -4690,48 +4708,59 @@ class Module:
 
     @synchronized(_codegen_lock)
     def hash_module(self) -> bytes:
-        """Get the hash of the module for the current block_dim.
+        """Recompute the content hash of the module's default compilation variant."""
+        return self._compute_module_hasher(self.options["block_dim"]).get_hash()
 
-        This function always creates a new ``ModuleHasher`` and computes the hash.
-        """
-        block_dim = self.options["block_dim"]
-        options = self.resolve_options(warp.config)
-        self.hashers[block_dim] = ModuleHasher(self._get_live_kernels(), options)
+    @synchronized(_codegen_lock)
+    def _compute_module_hasher(self, block_dim: int) -> ModuleHasher:
+        """Publish a compilation identity only after all references are resolved."""
+        options = self.resolve_options(warp.config, block_dim=block_dim)
+        kernels = self._get_live_kernels()
+        hasher = ModuleHasher(kernels, options)
+        if (
+            self.defer_reference_scan
+            and hasher.has_unresolved_static_expressions
+            and not any(kernel.adj.has_unresolved_static_expressions for kernel in hasher.kernel_hashes)
+        ):
+            # Helper statics may depend on tables populated after decoration.
+            # Defer their evaluation without treating this provisional digest
+            # as a canonical declaration identity.
+            hasher.is_complete = False
+        if self.defer_reference_scan and not hasher.is_complete:
+            return hasher
+        if not hasher.is_complete or hasher.has_unresolved_static_expressions:
+            # Resolve every root before deduplication, including dead branches
+            # and generic callees that cannot be classified by static lookup.
+            ModuleBuilder(self, options | {"output_arch": None}, hasher=hasher, deduplicate_kernels=False)
+            hasher = ModuleHasher(kernels, options, resolved_call_graph=True)
+        if not self.defer_reference_scan:
+            self._publish_module_hasher(block_dim, hasher, options)
+        return hasher
+
+    @synchronized(_codegen_lock)
+    def _publish_module_hasher(self, block_dim: int, hasher: ModuleHasher, options: dict) -> None:
+        """Cache one complete variant and replace a provisional declaration name."""
+        if self._pending_unique_kernel is not None:
+            # Declaration-time scanning could not see late-defined helpers.
+            # Link them before caching so reloading their modules unloads this one.
+            for kernel in hasher.kernel_hashes:
+                self._find_references(kernel.adj)
+            user_modules.pop(self.name, None)
+            self.name = f"{self._pending_unique_kernel}_{hasher.get_hash().hex()[:8]}"
+            self._pending_unique_kernel = None
+            user_modules.setdefault(self.name, self)
+        self.hashers[block_dim] = hasher
         self.resolved_options[block_dim] = options
-        return self.hashers[block_dim].get_hash()
 
     @synchronized(_codegen_lock)
     def get_module_hash(self, block_dim: int | None = None) -> bytes:
-        """Get the hash of the module for a block_dim variant.
-
-        If ``block_dim`` is ``None``, use the module-level default. If the
-        variant hash has not been computed yet, compute and cache it.
-        """
+        """Get the complete content hash for a compilation variant."""
         if block_dim is None:
             block_dim = self.options["block_dim"]
-
-        # Both branches below mutate shared ``@wp.func`` adjoint state
-        # (``ModuleBuilder`` runs ``adj.build`` to resolve deferred
-        # ``wp.static`` expressions; ``ModuleHasher`` reads the
-        # resulting adjoint blocks via ``hash_adjoint``). The two
-        # operations are stages of one logical "compute module hash"
-        # critical section, so they live in a single ``_codegen_lock``
-        # block. Splitting the lock per stage opens a window where
-        # another thread can re-run ``adj.build`` on a shared helper
-        # and clobber the state this thread is about to hash.
-        if self.has_unresolved_static_expressions or block_dim not in self.hashers:
-            with _codegen_lock:
-                if self.has_unresolved_static_expressions:
-                    options = self.resolve_options(warp.config, block_dim=block_dim)
-                    builder_options = options | {"output_arch": None, "block_dim": block_dim}
-                    _ = ModuleBuilder(self, builder_options)
-                    self.has_unresolved_static_expressions = False
-
-                if block_dim not in self.hashers:
-                    options = self.resolve_options(warp.config, block_dim=block_dim)
-                    self.hashers[block_dim] = ModuleHasher(self._get_live_kernels(), options)
-                    self.resolved_options[block_dim] = options
-
+        # Preparation and hashing share the codegen lock because generic
+        # functions' adjoint state is shared between compilation variants.
+        if block_dim not in self.hashers:
+            return self._compute_module_hasher(block_dim).get_hash()
         return self.hashers[block_dim].get_hash()
 
     def _cache_kernel_tid_extent_limit(self, kernel: Kernel, block_dim: int) -> None:

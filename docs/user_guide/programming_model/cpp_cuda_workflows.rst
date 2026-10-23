@@ -820,11 +820,12 @@ kernels. For example, ``my_addon.py`` can contain:
         fields={"r": wp.float32, "g": wp.float32, "b": wp.float32},
         initializer="aggregate",
     )
-    wp.experimental.build.add_builtin(
-        "my_addon_scale_color",
+    scale_color = wp.experimental.build.add_builtin(
+        "scale_color",
         {"value": Color, "factor": wp.float32},
         Color,
         native_name="my_addon::scale_color",
+        scope=__name__,
     )
 
     _build_options = wp.ModuleBuildOptions(
@@ -858,7 +859,7 @@ configure each kernel module before its first launch or AOT compilation:
     @wp.kernel
     def scale_colors(colors: wp.array[my_addon.Color], factor: float):
         tid = wp.tid()
-        colors[tid] = wp.my_addon_scale_color(colors[tid], factor)
+        colors[tid] = my_addon.scale_color(colors[tid], factor)
 
 
     my_addon.configure_module(scale_colors.module)
@@ -871,11 +872,25 @@ configure each kernel module before its first launch or AOT compilation:
         use_ptx=True,
     )
 
-Registered built-in names share Warp's global kernel namespace. Addons should
-use a package-specific prefix unless they intentionally add an overload to an
-existing Warp operation. Registrations are process-global and equivalent
-registrations are idempotent. Recreating a ctypes class on module reload does
-not make instances of the old and new Python classes interchangeable.
+Use ``scope=__name__`` to isolate an addon's registrations. Another addon can
+register its own ``scale_color`` with the same input types without collisions.
+Scopes accept a Python module object or its dotted name; the returned handles
+can be re-exported or imported under aliases using ordinary Python imports.
+Scoped registrations add no attributes to ``warp``. Native ctypes classes are
+also ordinary Python attributes, so addons can expose their own ``Color`` types.
+
+The Python registration scope, exact C++ ``native_name``, and consuming kernel
+module are independent. Scopes do not change native names or apply build options.
+Two Python scopes still cannot register incompatible layouts for one C++ type
+name. Calls without ``scope`` retain the global Warp kernel namespace and should
+use package-specific prefixes.
+
+Complete registration before compiling or launching consuming kernels. Kernels
+may be declared before registration or before the Warp helpers they call.
+
+Registrations are process-global and equivalent registrations are idempotent.
+Recreating a ctypes class on module reload does not make instances of the old
+and new Python classes interchangeable.
 
 Ahead-of-Time C++/CUDA Workflows
 --------------------------------
