@@ -32,6 +32,7 @@ import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy as shallowcopy
+from copy import deepcopy
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -2893,6 +2894,35 @@ def _normalize_extra_preamble(preamble: str) -> str:
     return preamble
 
 
+def _append_extra_preamble(first: str, second: str) -> str:
+    if not first:
+        return second
+    if not second:
+        return first
+    return _normalize_extra_preamble(first) + second
+
+
+def _validate_header_includes(headers: Sequence[str] | None, option: str) -> list[str]:
+    """Copy portable header names suitable for generated quoted includes."""
+    if headers is None:
+        return []
+    if isinstance(headers, (str, bytes)) or not isinstance(headers, Sequence):
+        raise TypeError(f"{option} must be a sequence of header names")
+    result = []
+    for name in headers:
+        if not isinstance(name, str):
+            raise TypeError(f"{option} entries must be strings")
+        if (
+            not name
+            or any(c in name for c in '\\:"<>')
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)
+            or any(part in ("", ".", "..") for part in name.split("/"))
+        ):
+            raise ValueError(f"Invalid {option} include name: {name!r}")
+        result.append(name)
+    return result
+
+
 def _validate_cuda_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
     """Copy and validate an NVRTC virtual include namespace."""
     if headers is None:
@@ -2923,16 +2953,34 @@ class ModuleBuildOptions:
 
     Example::
 
-        build_options = wp.ModuleBuildOptions(extra_cuda_include_dirs=["/path/to/include"])
+        build_options = wp.ModuleBuildOptions(include_dirs=["/path/to/include"], headers=["framework/operations.h"])
         wp.set_module_options({"extra_build_options": build_options})
 
     Changes to an instance take effect when it is passed to
     :func:`warp.set_module_options`. After modifying an instance, call
     :func:`warp.set_module_options` again so Warp invalidates the module's
     cached compilation state. Use :meth:`merged` to combine options from
-    multiple addons without modifying either input.
+    multiple addons without modifying either input. Addons can use
+    :func:`warp.set_module_build_options` to apply their options repeatedly
+    without duplicating earlier contributions.
 
     Args:
+        include_dirs: Include directories used for both CPU and CUDA modules,
+            before backend-specific directories. Each entry must be an absolute
+            path to an existing directory.
+        headers: Header names included for both CPU and CUDA modules. Warp emits
+            quoted includes after the manual preambles, in the supplied order,
+            followed by backend-specific headers. Names must be relative,
+            slash-separated paths without empty, dot, or parent components.
+            File contents are not hashed automatically; use
+            ``extra_build_dependencies`` to track changes to physical headers.
+        cpu_headers: Additional header names included only in CPU modules.
+        cuda_headers: Additional header names included only in CUDA modules.
+            These select includes; ``extra_cuda_headers`` supplies virtual
+            header contents instead.
+        preamble: Source inserted for both backends after Warp's headers,
+            before backend-specific preambles and the configured header includes.
+            It can define macros consumed by external headers.
         extra_cuda_include_dirs: Extra include directories used only when
             compiling CUDA modules. Each entry must be an absolute path to an
             existing directory.
@@ -2948,18 +2996,26 @@ class ModuleBuildOptions:
         extra_cuda_headers: Virtual include names mapped to CUDA source strings.
             NVRTC searches these before include directories. Names must be
             relative slash-separated paths without empty, dot, or parent
-            components. Names and complete contents are hashed automatically.
+            components. Include directives must use the complete virtual name;
+            quoted includes are not resolved relative to the including virtual
+            header. Names and complete contents are hashed automatically.
             This option affects CUDA modules only and requires the NVRTC backend.
         extra_build_dependencies: Files whose contents are hashed into the
             module hash. Each entry must be an absolute path to an existing
             file. Contents are re-read when the module hash is recomputed
-            (after :func:`warp.set_module_options` or in a new process), not
+            (after :func:`warp.set_module_options`,
+            :func:`warp.set_module_build_options`, or in a new process), not
             on every launch.
     """
 
     def __init__(
         self,
         *,
+        include_dirs: Sequence[str | os.PathLike[str]] | None = None,
+        headers: Sequence[str] | None = None,
+        cpu_headers: Sequence[str] | None = None,
+        cuda_headers: Sequence[str] | None = None,
+        preamble: str = "",
         extra_cuda_include_dirs: Sequence[str | os.PathLike[str]] | None = None,
         extra_cpu_include_dirs: Sequence[str | os.PathLike[str]] | None = None,
         extra_cuda_preamble: str = "",
@@ -2967,24 +3023,79 @@ class ModuleBuildOptions:
         extra_cuda_headers: Mapping[str, str] | None = None,
         extra_build_dependencies: Sequence[str | os.PathLike[str]] | None = None,
     ):
+        if isinstance(include_dirs, (str, bytes, os.PathLike)):
+            raise TypeError("include_dirs must be a sequence of directory paths")
+        if not isinstance(preamble, str):
+            raise TypeError(f"preamble must be a str, got {type(preamble).__name__}")
         if not isinstance(extra_cuda_preamble, str):
             raise TypeError(f"extra_cuda_preamble must be a str, got {type(extra_cuda_preamble).__name__}")
         if not isinstance(extra_cpu_preamble, str):
             raise TypeError(f"extra_cpu_preamble must be a str, got {type(extra_cpu_preamble).__name__}")
+        self.include_dirs = list(include_dirs) if include_dirs is not None else []
+        self.headers = _validate_header_includes(headers, "headers")
+        self.cpu_headers = _validate_header_includes(cpu_headers, "cpu_headers")
+        self.cuda_headers = _validate_header_includes(cuda_headers, "cuda_headers")
+        self.preamble = preamble
         self.extra_cuda_include_dirs = list(extra_cuda_include_dirs) if extra_cuda_include_dirs is not None else []
         self.extra_cpu_include_dirs = list(extra_cpu_include_dirs) if extra_cpu_include_dirs is not None else []
         self.extra_cuda_preamble = extra_cuda_preamble
         self.extra_cpu_preamble = extra_cpu_preamble
         self.extra_cuda_headers = _validate_cuda_headers(extra_cuda_headers)
         self.extra_build_dependencies = list(extra_build_dependencies) if extra_build_dependencies is not None else []
+        self._contributions: list[tuple[str | None, ModuleBuildOptions]] = []
+
+    def _iter_options(self):
+        yield self
+        for _, options in self._contributions:
+            yield from options._iter_options()
+
+    def _include_dirs(self, device: str) -> list[str | os.PathLike[str]]:
+        directories = {}
+        for options in self._iter_options():
+            for path in (*options.include_dirs, *getattr(options, f"extra_{device}_include_dirs")):
+                directories.setdefault(os.fspath(path), path)
+        return list(directories.values())
+
+    def _preamble(self, device: str) -> str:
+        result = ""
+        for options in self._iter_options():
+            preamble = _append_extra_preamble(options.preamble, getattr(options, f"extra_{device}_preamble"))
+            headers = _validate_header_includes(options.headers, "headers")
+            headers += _validate_header_includes(getattr(options, f"{device}_headers"), f"{device}_headers")
+            includes = "".join(f'#include "{name}"\n' for name in headers)
+            result = _append_extra_preamble(result, _append_extra_preamble(preamble, includes))
+        return result
+
+    def _cuda_headers(self) -> dict[str, str]:
+        headers = {}
+        for options in self._iter_options():
+            for name, source in _validate_cuda_headers(options.extra_cuda_headers).items():
+                if name in headers and headers[name] != source:
+                    raise ValueError(f"Conflicting extra_cuda_headers definitions for {name!r}")
+                headers[name] = source
+        return headers
+
+    def _build_dependencies(self) -> list[str | os.PathLike[str]]:
+        dependencies = {}
+        for options in self._iter_options():
+            for path in options.extra_build_dependencies:
+                dependencies.setdefault(os.fspath(path), path)
+        return list(dependencies.values())
 
     def merged(self, *others: ModuleBuildOptions) -> ModuleBuildOptions:
-        """Return build options formed by appending one or more option sets.
+        """Return a copy with additional option sets appended in argument order.
 
-        Include directories and dependencies retain their first occurrence.
-        Preambles are concatenated in argument order with a newline between
-        non-empty values. Virtual CUDA headers with the same name must have
-        identical contents; conflicting definitions raise :class:`ValueError`.
+        Each option set retains its preambles and header lists until compilation,
+        so its macros precede its headers. The returned instance's public fields
+        describe the initial option set and remain editable; appended sets are
+        independent snapshots. Include directories and dependencies retain their
+        first occurrence when resolving compiler options. Header occurrences are
+        preserved, including intentional repeated includes. Virtual CUDA headers
+        with the same name must have identical contents.
+
+        This operation appends every input, including repeated inputs. Use
+        :func:`warp.set_module_build_options` to configure an addon's contribution
+        repeatedly without appending it again.
 
         Args:
             *others: Additional build options to append.
@@ -2992,50 +3103,13 @@ class ModuleBuildOptions:
         Returns:
             A new options instance. The inputs are not modified.
         """
-
-        def append_unique(target, additions):
-            existing = {os.fspath(value) for value in target}
-            for value in additions:
-                key = os.fspath(value)
-                if key not in existing:
-                    target.append(value)
-                    existing.add(key)
-
-        def append_preamble(first, second):
-            if not first:
-                return second
-            if not second:
-                return first
-            return _normalize_extra_preamble(first) + second
-
-        cuda_include_dirs = list(self.extra_cuda_include_dirs)
-        cpu_include_dirs = list(self.extra_cpu_include_dirs)
-        cuda_preamble = self.extra_cuda_preamble
-        cpu_preamble = self.extra_cpu_preamble
-        dependencies = list(self.extra_build_dependencies)
-        cuda_headers = _validate_cuda_headers(self.extra_cuda_headers)
-
         for other in others:
             if not isinstance(other, ModuleBuildOptions):
                 raise TypeError(f"others must contain ModuleBuildOptions instances, got {type(other).__name__}")
-            append_unique(cuda_include_dirs, other.extra_cuda_include_dirs)
-            append_unique(cpu_include_dirs, other.extra_cpu_include_dirs)
-            cuda_preamble = append_preamble(cuda_preamble, other.extra_cuda_preamble)
-            cpu_preamble = append_preamble(cpu_preamble, other.extra_cpu_preamble)
-            append_unique(dependencies, other.extra_build_dependencies)
-            for name, source in _validate_cuda_headers(other.extra_cuda_headers).items():
-                if name in cuda_headers and cuda_headers[name] != source:
-                    raise ValueError(f"Conflicting extra_cuda_headers definitions for {name!r}")
-                cuda_headers[name] = source
-
-        return ModuleBuildOptions(
-            extra_cuda_include_dirs=cuda_include_dirs,
-            extra_cpu_include_dirs=cpu_include_dirs,
-            extra_cuda_preamble=cuda_preamble,
-            extra_cpu_preamble=cpu_preamble,
-            extra_build_dependencies=dependencies,
-            extra_cuda_headers=cuda_headers,
-        )
+        result = deepcopy(self)
+        result._contributions.extend((None, deepcopy(other)) for other in others)
+        result._cuda_headers()
+        return result
 
 
 def _resolve_build_dependencies(dependencies: Sequence[str | os.PathLike[str]]) -> tuple[tuple[str, str], ...]:
@@ -4144,11 +4218,16 @@ class ModuleBuilder:
             module_header = warp._src.codegen.cuda_module_header.format(block_dim=self.options["block_dim"])
 
         source = type_defines + module_header + extra_preamble + warp._src.codegen.codegen_cast_macros + source
-        if device == "cuda" and self.options.get("extra_cuda_headers"):
+        cuda_header_inputs = (
+            self.options.get("extra_cuda_headers", ()),
+            self.options.get("extra_build_dependencies", ()),
+        )
+        if device == "cuda" and any(cuda_header_inputs):
             # NVRTC PCH matching checks the initial preprocessor directives, but
-            # not virtual header contents. Make that content identity explicit
-            # before the first include, so modules cannot reuse stale headers.
-            header_hash = hashlib.sha256(json.dumps(self.options["extra_cuda_headers"]).encode("utf-8")).hexdigest()
+            # not the contents or timestamps of included headers. Include both
+            # virtual sources and declared disk dependencies before the first
+            # include so changing either invalidates precompiled headers too.
+            header_hash = hashlib.sha256(json.dumps(cuda_header_inputs).encode("utf-8")).hexdigest()
             source = f'#define WP_EXTERNAL_CUDA_HEADERS_HASH "{header_hash}"\n' + source
 
         return source
@@ -4597,17 +4676,13 @@ class Module:
                 f"got {type(extra_build_options).__name__}."
             )
         options["extra_cuda_include_dirs"] = tuple(
-            os.fspath(path) for path in extra_build_options.extra_cuda_include_dirs
+            os.fspath(path) for path in extra_build_options._include_dirs("cuda")
         )
-        options["extra_cpu_include_dirs"] = tuple(
-            os.fspath(path) for path in extra_build_options.extra_cpu_include_dirs
-        )
-        options["extra_cuda_preamble"] = _normalize_extra_preamble(extra_build_options.extra_cuda_preamble)
-        options["extra_cpu_preamble"] = _normalize_extra_preamble(extra_build_options.extra_cpu_preamble)
-        options["extra_cuda_headers"] = tuple(
-            sorted(_validate_cuda_headers(extra_build_options.extra_cuda_headers).items())
-        )
-        options["extra_build_dependencies"] = _resolve_build_dependencies(extra_build_options.extra_build_dependencies)
+        options["extra_cpu_include_dirs"] = tuple(os.fspath(path) for path in extra_build_options._include_dirs("cpu"))
+        options["extra_cuda_preamble"] = _normalize_extra_preamble(extra_build_options._preamble("cuda"))
+        options["extra_cpu_preamble"] = _normalize_extra_preamble(extra_build_options._preamble("cpu"))
+        options["extra_cuda_headers"] = tuple(sorted(extra_build_options._cuda_headers().items()))
+        options["extra_build_dependencies"] = _resolve_build_dependencies(extra_build_options._build_dependencies())
 
         # Resolve None-means-autodetect for enable_tiles_in_stack_memory
         enable_tiles = config.enable_tiles_in_stack_memory
@@ -13763,6 +13838,69 @@ def set_module_options(options: dict[str, Any], module: Any = None):
         module_object._set_strip_hash(options["strip_hash"])
     module_object.options.update(options)
     module_object.mark_modified()
+
+
+def set_module_build_options(options: ModuleBuildOptions, *, key: str, module: Any = None) -> None:
+    """Set an addon's build options without duplicating its previous contribution.
+
+    Experimental: this API may change in future releases.
+
+    Each key identifies one contribution within the module. A new key appends
+    its options after existing build inputs; reusing a key replaces its options
+    in the original position. Both the supplied options and earlier contributions
+    are copied, so later changes require another call to this function.
+
+    Every call refreshes the module's compilation inputs, including the contents
+    of declared file dependencies. With the default ``strip_hash=False``, changed
+    inputs select a new content-hashed artifact; unchanged inputs reuse the cached
+    binary. ``strip_hash=True`` disables this automatic artifact refresh: loaded
+    code or existing artifact files may still be reused. For stable-symbol AOT
+    rebuilds, pass a fresh ``module_dir`` to :func:`compile_aot_module` and load
+    the resulting artifact into a new external runtime module. Unloading the old
+    module alone does not remove its existing artifact files.
+
+    Header order and repeated includes within each contribution are preserved.
+    Setting ``extra_build_options`` through :func:`set_module_options` replaces
+    all build inputs, including these named contributions.
+
+    Args:
+        options: Build options contributed by the addon.
+        key: Nonempty identifier for the addon, typically its Python ``__name__``.
+        module: Warp module, Python module, or module name to configure. If omitted,
+            configure the calling Python module.
+
+    Raises:
+        TypeError: If options is not a ModuleBuildOptions instance or key is not a string.
+        ValueError: If key is empty or virtual header definitions conflict.
+    """
+    if not isinstance(options, ModuleBuildOptions):
+        raise TypeError(f"options must be a ModuleBuildOptions instance, got {type(options).__name__}")
+    if not isinstance(key, str):
+        raise TypeError(f"key must be a str, got {type(key).__name__}")
+    if not key:
+        raise ValueError("key must be a nonempty string")
+    if module is None:
+        module = _get_caller_module_name(stack_level=2)
+    module_object = _resolve_module(module)
+    with _codegen_lock:
+        current = module_object.options["extra_build_options"]
+        if current is None:
+            combined = ModuleBuildOptions()
+        elif isinstance(current, ModuleBuildOptions):
+            combined = deepcopy(current)
+        else:
+            raise TypeError("Module option 'extra_build_options' must be a ModuleBuildOptions instance")
+        contribution = (key, deepcopy(options))
+        for index, (existing_key, _) in enumerate(combined._contributions):
+            if existing_key == key:
+                combined._contributions[index] = contribution
+                break
+        else:
+            combined._contributions.append(contribution)
+        # Validate before replacing the module state so conflicting contributions
+        # leave the previously configured module usable.
+        combined._cuda_headers()
+        set_module_options({"extra_build_options": combined}, module=module_object)
 
 
 def get_module_options(module: Any = None) -> dict[str, Any]:

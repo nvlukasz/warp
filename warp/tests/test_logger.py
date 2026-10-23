@@ -228,7 +228,7 @@ class TestLogger(unittest.TestCase):
         captured = {}
 
         def compile_cuda(*args):
-            captured["verbose"] = args[9]
+            captured["verbose"] = args[12]
             return 0
 
         try:

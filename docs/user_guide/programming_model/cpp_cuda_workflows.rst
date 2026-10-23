@@ -436,23 +436,46 @@ Extra build inputs for a module can be grouped in
 .. code:: python
 
     build_options = wp.ModuleBuildOptions(
-        extra_cuda_include_dirs=[my_cuda_include_dir],
-        extra_cpu_include_dirs=[my_cpu_include_dir],
-        extra_cuda_preamble='#include "my_cuda_addon.h"',
-        extra_cpu_preamble='#include "my_cpu_addon.h"',
-        extra_build_dependencies=[my_cuda_addon_header, my_cpu_addon_header],
+        include_dirs=[my_include_dir],
+        headers=["external_framework/operations.h"],
+        extra_build_dependencies=[my_operations_header],
     )
     wp.set_module_options({"extra_build_options": build_options})
 
-The preambles are inserted after Warp's own headers, but before codegen-only
-cast macros and the generated code. An external header may therefore use public
+``include_dirs`` and ``headers`` apply to both CPU and CUDA modules. Warp
+turns each header name into a quoted ``#include`` directive; the adapter does
+not need to construct a preamble for ordinary includes. Names are relative,
+slash-separated paths without empty, ``.`` or ``..`` components. Put absolute
+directory paths in ``include_dirs`` instead.
+
+For headers that need configuration macros or backend-specific declarations:
+
+.. code:: python
+
+    build_options = wp.ModuleBuildOptions(
+        include_dirs=[my_include_dir],
+        headers=["external_framework/common.h"],
+        cpu_headers=["external_framework/cpu.h"],
+        cuda_headers=["external_framework/cuda.h"],
+        preamble="#define EXTERNAL_FRAMEWORK_WARP 1",
+    )
+
+Warp emits the common ``preamble``, the corresponding
+``extra_cpu_preamble`` or ``extra_cuda_preamble``, the common ``headers``,
+and finally the corresponding backend's header list, in that order. The
+existing backend-specific include directories are searched after the common
+directories. Manual preambles can still contain arbitrary includes and native
+code when the convenience lists are insufficient.
+
+The preambles and generated includes are inserted after Warp's own headers,
+but before codegen-only cast macros and the generated code. An external header may therefore use public
 Warp macros such as ``CUDA_CALLABLE`` and ordinary C++ function-style casts,
 and the generated kernels see everything the preamble declares. A preamble
 cannot define macros that Warp's headers consume, because those are already
 included.
 
-Warp hashes the configured include-directory paths, but not the contents of
-headers resolved through them. List external headers and other build inputs in
+Warp hashes the configured include-directory paths, header names and their
+order, but not the contents of physical headers resolved through them. List external headers and other build inputs in
 ``extra_build_dependencies`` so Warp also hashes their contents. Dependency
 contents are re-read whenever the module hash is recomputed — after
 ``wp.set_module_options()`` or in a new process — not on every launch.
@@ -463,18 +486,37 @@ take effect when it is passed to :func:`wp.set_module_options()
 ``wp.set_module_options()`` again so Warp invalidates the module's cached
 compilation state.
 
-If more than one addon contributes build inputs, combine them without
-discarding earlier settings:
+Addons should apply their options with :func:`warp.set_module_build_options`.
+Use the addon's Python module name as its key. Repeating the call replaces that
+addon's contribution in its original position, preserving inputs from other
+addons and refreshing declared file dependencies. With the default
+``strip_hash=False``, changed inputs select a new content-hashed artifact and
+unchanged inputs reuse the cached binary:
 
 .. code:: python
 
-    current = wp.get_module_options(kernel.module)["extra_build_options"]
-    if current is None:
-        current = wp.ModuleBuildOptions()
-    wp.set_module_options(
-        {"extra_build_options": current.merged(addon_build_options)},
-        module=kernel.module,
-    )
+    wp.set_module_build_options(addon_build_options, key=__name__, module=kernel.module)
+
+The function snapshots the supplied options. After changing an options instance
+or a declared header file, call it again to update the module. The key is local
+to the configured module; it does not create a global addon registration.
+Setting ``extra_build_options`` directly with ``wp.set_module_options()`` replaces
+all build inputs, including named addon contributions.
+
+``strip_hash=True`` disables automatic artifact refresh. Reapplying build options
+can update dependency hashes while still reusing loaded code or existing artifact
+files. For each AOT rebuild that needs stable symbol names, pass a fresh
+``module_dir`` to :func:`warp.compile_aot_module` and load the resulting artifact
+into a new external runtime module. Unloading a module alone does not remove an
+existing stripped artifact from disk.
+
+For explicit composition, ``first.merged(second)`` returns an independent copy
+with each option set's complete preamble and include block in argument order.
+The result's public fields still describe the first set; for example, replacing
+``result.headers`` replaces the first set's headers. Appended sets remain snapshots
+of their inputs. ``merged()`` appends every supplied set, so use
+``set_module_build_options()`` for repeated addon configuration. Both operations
+preserve intentional repeated includes within an option set.
 
 Virtual CUDA Headers
 ~~~~~~~~~~~~~~~~~~~~
@@ -492,13 +534,20 @@ configuration of other modules:
                 "CUDA_CALLABLE int addon_scale(int x) { return x * ADDON_SCALE; }\n"
             ),
         },
-        extra_cuda_preamble='#include "my_addon/operations.h"',
+        cuda_headers=["my_addon/operations.h"],
     )
     wp.set_module_options({"extra_build_options": addon_options}, module=kernel.module)
 
-NVRTC searches these virtual names before the configured include directories.
+``cuda_headers`` is a list of names to include; ``extra_cuda_headers`` is a
+mapping that supplies the source contents for virtual headers. Supplying a
+virtual source does not include it automatically. NVRTC searches these virtual
+names before the configured include directories.
 Names are relative, slash-separated include paths; absolute paths, empty path
 components, ``.`` and ``..`` components, and embedded NUL characters are rejected.
+Virtual headers match the exact name in an include directive; mapping names do
+not create directories for relative include lookup. For example, a virtual
+``my_addon/operations.h`` must include its sibling as
+``#include "my_addon/config.h"``, rather than ``#include "config.h"``.
 Warp hashes both names and complete source strings, including headers reached
 transitively, and includes that identity in NVRTC's precompiled-header matching.
 Reapply the options after changing header contents. When composing options with
@@ -1003,22 +1052,14 @@ kernels. For example, ``my_addon.py`` can contain:
     )
 
     _build_options = wp.ModuleBuildOptions(
-        extra_cuda_include_dirs=[include_dir],
-        extra_cpu_include_dirs=[include_dir],
-        extra_cuda_preamble='#include "my_addon.h"',
-        extra_cpu_preamble='#include "my_addon.h"',
+        include_dirs=[include_dir],
+        headers=["my_addon.h"],
         extra_build_dependencies=[header],
     )
 
 
     def configure_module(module):
-        current = wp.get_module_options(module)["extra_build_options"]
-        if current is None:
-            current = wp.ModuleBuildOptions()
-        wp.set_module_options(
-            {"extra_build_options": current.merged(_build_options)},
-            module=module,
-        )
+        wp.set_module_build_options(_build_options, key=__name__, module=module)
 
 Users import the addon before compiling kernels that call its built-ins, and
 configure each kernel module before its first launch or AOT compilation:

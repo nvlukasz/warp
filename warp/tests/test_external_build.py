@@ -2323,11 +2323,11 @@ class TestExternalBuild(unittest.TestCase):
 
         merged = base.merged(addon)
 
-        self.assertEqual(merged.extra_cuda_include_dirs, ["cuda/base", "shared", "cuda/addon"])
-        self.assertEqual(merged.extra_cpu_include_dirs, ["cpu/base", "cpu/addon"])
-        self.assertEqual(merged.extra_cuda_preamble, "#define BASE_CUDA 1\n#define ADDON_CUDA 1\n")
-        self.assertEqual(merged.extra_cpu_preamble, "#define BASE_CPU 1\n#define ADDON_CPU 1")
-        self.assertEqual(merged.extra_build_dependencies, ["base.h", "addon.h"])
+        self.assertEqual(merged._include_dirs("cuda"), ["cuda/base", "shared", "cuda/addon"])
+        self.assertEqual(merged._include_dirs("cpu"), ["cpu/base", "cpu/addon"])
+        self.assertEqual(merged._preamble("cuda"), "#define BASE_CUDA 1\n#define ADDON_CUDA 1\n")
+        self.assertEqual(merged._preamble("cpu"), "#define BASE_CPU 1\n#define ADDON_CPU 1")
+        self.assertEqual(merged._build_dependencies(), ["base.h", "addon.h"])
         self.assertEqual(base.extra_cuda_include_dirs, ["cuda/base", "shared"])
 
         with self.assertRaisesRegex(TypeError, "ModuleBuildOptions"):

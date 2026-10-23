@@ -144,6 +144,7 @@ from warp._src.context import set_device as set_device
 from warp._src.context import can_access as can_access
 from warp._src.context import synchronize_device as synchronize_device
 from warp._src.context import set_module_options as set_module_options
+from warp._src.context import set_module_build_options as set_module_build_options
 from warp._src.context import get_module_options as get_module_options
 from warp._src.context import get_module as get_module
 from warp._src.context import force_load as force_load

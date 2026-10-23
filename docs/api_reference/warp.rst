@@ -360,6 +360,7 @@ Module Management
    get_module_options
    load_aot_module
    load_module
+   set_module_build_options
    set_module_options
 
 CUDA Stream Management
