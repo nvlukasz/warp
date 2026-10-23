@@ -5,7 +5,7 @@
 # Example External Addon
 #
 # A small external package provides a native value, a header-defined function,
-# and composable build requirements. An optional addon-managed host library
+# and independent CPU/CUDA headers. An optional addon-managed host library
 # supplies configuration through ctypes; generated kernels use only headers.
 #
 # Run without a host library:
@@ -49,8 +49,9 @@ def build_options():
     root = Path(__file__).resolve().parent / "external_addon"
     return wp.ModuleBuildOptions(
         include_dirs=[root],
-        headers=["operations.h"],
-        extra_build_dependencies=[root / "config.h", root / "operations.h"],
+        cpu_headers=["operations_cpu.h"],
+        cuda_headers=["operations_cuda.h"],
+        extra_build_dependencies=[root / "config.h", root / "operations_cpu.h", root / "operations_cuda.h"],
     )
 
 

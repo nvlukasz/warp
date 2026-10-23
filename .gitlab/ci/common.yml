@@ -218,6 +218,7 @@ default:
         - .gitlab/ci/*
         - warp/**/*
         - pyproject.toml
+        - setup.py
         - tools/**/*
         - deps/*
         - build_lib.py

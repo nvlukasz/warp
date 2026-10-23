@@ -644,6 +644,50 @@ replace a CPU header. AOT compilation and binary-only graph export work normally
 portable graph export with ``source_fallback=True`` rejects modules requiring
 virtual headers because the capture format does not embed them.
 
+CPU-Only External Packages
+--------------------------
+
+A portable addon can import, register native types and functions, configure
+headers, and execute CPU kernels without a CUDA-capable GPU, driver, or toolkit.
+Keep registration independent of device discovery. Use ``extra_cpu_preamble``
+and ``extra_cpu_include_dirs`` for the CPU implementation; configure CUDA headers
+separately through the corresponding CUDA options. Importing the package should
+not initialize CUDA or load a CUDA-only host library.
+
+The executable ``warp.examples.interop.example_external_addon`` demonstrates
+one public operation implemented by separate CPU and CUDA headers. Its optional
+host runtime is loaded through ctypes only when a library path is supplied;
+it is owned by the addon and is not linked into generated kernels. Run it on a
+CPU-only installation with:
+
+.. code:: shell
+
+    uv run -m warp.examples.interop.example_external_addon --device cpu
+
+Warp supplies the CPU JIT compiler. Building Warp itself or an addon's host
+library requires a host C++ compiler; headers using the platform's C++ standard
+library also require its development headers and explicit include directories in
+``extra_cpu_include_dirs``. The embedded CPU compiler does not automatically
+discover the host compiler's C++ standard-library include search paths. A source
+build can explicitly omit CUDA and MathDx:
+
+.. code:: shell
+
+    uv run build_lib.py --no-cuda --no-use-libmathdx
+
+Native types retain the same standard-layout, trivially-copyable ABI requirements
+on CPU. Package all required headers with the addon and list direct and transitive
+headers in ``extra_build_dependencies``. The example's CUDA header rejects CPU
+compilation with a message naming the CPU alternative. CUDA-only packages should
+likewise reject unsupported devices explicitly instead of falling back to an
+unrelated implementation or loading unused GPU libraries at import time.
+
+CI runs ``tools/ci/test_cpu_external_addon.py`` in a plain Linux container with no
+CUDA libraries, toolkit, or GPU devices. It builds a CPU-only Warp wheel, installs
+it into a separate environment, and validates the packaged addon with and without
+its compiled host runtime. This checks packaging and the entire CPU workflow,
+beyond selecting ``device="cpu"`` on a CUDA-equipped development machine.
+
 External Native Value Types
 ---------------------------
 
