@@ -255,8 +255,14 @@ def add_native_type(
             Omit this for an opaque value type.
         initializer: Set to ``"aggregate"`` to allow construction from all
             fields in kernels. In this mode, ``fields`` must list every ctypes
-            field in declaration order. Default construction is always
-            allowed.
+            field in declaration order. Set to ``"bytes"`` to opt into captured
+            snapshots of a trivially copyable native value, including opaque
+            types. The native type must be default-constructible. Pointer fields
+            retain their addresses; the caller owns the referenced resources and
+            must keep them alive on the correct device while kernels use them.
+            Snapshots containing addresses are process-local and cannot be
+            relocated by AOT or graph serialization. Default and copy
+            construction are always allowed.
 
     Returns:
         ``ctype``, which is used directly as the Warp annotation and array
@@ -268,8 +274,8 @@ def add_native_type(
         raise ValueError(f"native_name must be a qualified C++ identifier, got {native_name!r}")
     if fields is not None and not isinstance(fields, _Mapping):
         raise TypeError(f"fields must be a mapping or None, got {type(fields).__name__}")
-    if initializer not in (None, "aggregate"):
-        raise ValueError("initializer must be None or 'aggregate'")
+    if initializer not in (None, "aggregate", "bytes"):
+        raise ValueError("initializer must be None, 'aggregate', or 'bytes'")
     if initializer == "aggregate" and fields is None:
         raise ValueError("initializer='aggregate' requires exposed fields")
 

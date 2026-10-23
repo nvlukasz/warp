@@ -510,14 +510,30 @@ also check each exposed member's C++ type. CPU compilation checks every exposed
 field offset, while CUDA compilation checks each field size. Setting
 ``initializer="aggregate"`` opts into ordered field construction such as
 ``Color(r, g, b)`` inside kernels. In this mode, ``fields`` must contain every
-ctypes field in declaration order. Without it, only default construction is
-available.
+ctypes field in declaration order. Default and explicit copy construction are
+available independently of the initialization policy.
 
 Pass ``fields=None`` (the default) for an opaque type. Opaque values can cross
 kernel and registered built-in boundaries and can be stored in arrays, but
-their members and captured constants are not exposed. Warp does not manage
+their members are not exposed and captured constants require explicit opt-in. Warp does not manage
 resources referenced by opaque values; the external package remains
 responsible for their ownership and lifetime.
+
+An opaque, standard-layout and trivially copyable native type can explicitly opt
+into captured byte snapshots with ``initializer="bytes"``. Warp reconstructs a
+properly aligned, default-constructed object from the captured ctypes representation;
+it does not invoke an external byte constructor or waive ABI checks. The snapshot is
+an immutable compile-time value. Use ``NativeType(captured_value)`` inside a kernel
+to make a mutable local copy. Ordinary native types also support explicit copy
+construction.
+
+A captured pointer is an address, not ownership of its allocation. The addon must
+retain all referenced resources until asynchronous work completes and use them only
+on an appropriate device. Pointee contents remain runtime data. Capture schema and
+bytes participate in compilation identity; mutating a ctypes object after compilation
+does not update an already compiled kernel. Create a new binding/kernel for a new
+snapshot, or pass changing values as launch arguments. Address-bearing snapshots are
+process-local and must not be reused as portable AOT artifacts or serialized graphs.
 
 Native value types do not automatically gain arithmetic or differentiation.
 Register operations explicitly with :func:`warp.experimental.build.add_builtin`,
