@@ -451,6 +451,24 @@ def iter_ast_nodes_of_types(root: ast.AST, *types: type):
                 todo.append(value)
 
 
+def _uses_tile_state(adj) -> bool:
+    """Return whether ``adj`` or a reachable user function uses Warp's cooperative tile state."""
+    pending = [adj]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        for var in (*current.args, *current.variables):
+            var_type = strip_reference(var.type)
+            # Query constructors use cooperative state even without producing a tile of results.
+            if is_tile(var_type) or is_tile_stack(var_type) or var_type in (BvhQueryTiled, MeshQueryAABBTiled):
+                return True
+        pending.extend(callee.adj for callee in current.called_user_functions)
+    return False
+
+
 def _is_texture_type(var_type: type) -> bool:
     """Check if var_type is a Texture subclass (Texture2D, Texture3D, etc.)."""
     from warp._src.texture import Texture  # noqa: PLC0415
@@ -9186,6 +9204,11 @@ def codegen_kernel(kernel, device, options):
         raise WarpCodegenError(
             f"Kernel '{kernel.key}' with entry_point_abi={entry_point_abi!r} cannot use "
             f"wp.{launch_index_name}(); the external entry point does not define dim or _idx."
+        )
+    if entry_point_abi == "external" and _uses_tile_state(adj):
+        raise WarpCodegenError(
+            f"Kernel '{kernel.key}' with entry_point_abi='external' cannot use Warp tiles or cooperative tile queries; "
+            "tile values, stacks, and query state require Warp's block layout and launch convention."
         )
     if is_external_entry and adj.get_total_required_shared():
         raise WarpCodegenError(

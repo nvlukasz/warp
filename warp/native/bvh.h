@@ -7,10 +7,12 @@
 
 #include "intersect.h"
 
+#ifndef BVH_SHARED_STACK
 #ifdef __CUDA_ARCH__
 #define BVH_SHARED_STACK 1
 #else
 #define BVH_SHARED_STACK 0
+#endif
 #endif
 
 // Scratch-backed traversal stacks: the slab comes from caller-bound scratch

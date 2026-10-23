@@ -2082,7 +2082,7 @@ template <int N> inline CUDA_CALLABLE launch_coord_t launch_coord(size_t linear,
 inline CUDA_CALLABLE int block_dim()
 {
 #if defined(__CUDA_ARCH__)
-    return blockDim.x;
+    return blockDim.x * blockDim.y * blockDim.z;
 #else
     return WP_TILE_BLOCK_DIM;
 #endif

@@ -2096,12 +2096,17 @@ def kernel(
             ``"external"`` emits a CUDA-only entry point with exactly the declared
             arguments and no implicit launch bounds or thread indexing. The
             external runtime owns the grid, block, argument layout, and bounds checks.
+            This ABI rejects register and shared-memory tiles, tile stacks, and
+            cooperative tile queries because the external block geometry need not
+            follow Warp's tile layout.
             ``"external_constant_params"`` is supported by CUDA only; it emits
             a no-argument external entry point and binds the kernel's single
             Warp struct argument to the constant-memory symbol ``params``. It
             cannot be launched with :func:`warp.launch`. Both external ABIs require
             ``enable_backward=False`` and reject :func:`warp.tid`, shared-memory
-            tiles, and deterministic lowering. This API may change in future releases.
+            tiles, and deterministic lowering. CUDA modules containing either ABI
+            use per-thread local BVH and mesh query stacks for all their kernels.
+            This API may change in future releases.
         grid_stride: Whether to emit a grid-stride loop. ``False`` opts
             into a lean launch (no grid-stride loop) with lower per-thread
             overhead and register pressure, but the block count cannot be
@@ -4303,6 +4308,10 @@ class ModuleBuilder:
         else:
             extra_preamble = self.options.get("extra_cuda_preamble", "")
             module_header = warp._src.codegen.cuda_module_header.format(block_dim=self.options["block_dim"])
+            if any(kernel.options.get("entry_point_abi", "warp") != "warp" for kernel in self.kernels):
+                # External launches need not match the compiled block size. Select
+                # one local-stack query layout for every function in the module.
+                module_header = "#define BVH_SHARED_STACK 0\n" + module_header
 
         source = type_defines + module_header + extra_preamble + warp._src.codegen.codegen_cast_macros + source
         cuda_header_inputs = (
