@@ -1173,6 +1173,8 @@ those declared in Python:
 
 .. code-block:: python
 
+    from tempfile import TemporaryDirectory
+
     @wp.kernel(
         name="framework_step",
         module="unique",
@@ -1183,9 +1185,12 @@ those declared in Python:
         my_addon.scale(address, scale)
 
     my_addon.configure_module(step.module)
+    # Retain this owner with the external runtime until its work has completed.
+    artifact_directory = TemporaryDirectory(prefix="warp-framework-")
     artifacts = wp.compile_aot_module(
         step.module,
         device="cuda:0",
+        module_dir=artifact_directory.name,
         use_ptx=False,
         strip_hash=True,
     )
@@ -1196,9 +1201,21 @@ own CUDA indexing. Load the returned CUBIN using ``cuModuleLoad`` and resolve
 symbol uses the kernel's explicit name without a generated suffix. Without it,
 the artifact's generated source records the hashed symbol name.
 
+``strip_hash=True`` also disables automatic artifact refresh. After changing
+headers or other build inputs, reapply the addon's configuration and compile into
+a fresh directory as shown above. Load the newly returned CUBIN into a new CUDA
+module and obtain its function handle; an already loaded module still contains
+the old code. Unloading a Warp module alone does not remove an existing stripped
+artifact from disk. Retain ``artifact_directory`` with the external runtime's
+module owner, then call ``artifact_directory.cleanup()`` after all work completes
+and the loaded CUDA module is unloaded. This keeps the artifact paths valid for
+the runtime's lifetime.
+
 Pass only the declared arguments to ``cuLaunchKernel``; Warp does not add a
 launch-bounds argument, flatten the grid, insert a bounds guard, or impose a
-one-dimensional block. A kernel with no parameters accepts no launch arguments.
+one-dimensional block. :func:`warp.block_dim` returns the total number of threads
+in the physical block, including its y and z dimensions. A kernel with no
+parameters accepts no launch arguments.
 Scalar and registered native-value arguments use their generated C++ value
 layout. The caller must match each argument's size and alignment; Python object
 addresses are not native argument values.
@@ -1209,9 +1226,21 @@ referenced allocations alive until its asynchronous work completes. Captured
 pointer values refer to the current process and device; a compiled artifact does
 not transfer allocation ownership or make those pointers portable.
 
-External entry points are CUDA-only and forward-only. They cannot be launched
-with :func:`warp.launch`, use :func:`warp.tid`, use shared-memory tiles, or use
-Warp's deterministic lowering. The existing ``"external_constant_params"`` ABI
+BVH and mesh queries use per-thread local traversal stacks in CUDA modules
+containing either external entry-point ABI. Their storage does not depend on the
+compiled ``block_dim``. All kernels in the module use the same query representation,
+which can change query performance for ordinary Warp kernels sharing that module.
+Use ``module="unique"`` or a separate module for external kernels to preserve the
+ordinary kernels' shared-stack implementation.
+
+The ``"external"`` ABI is CUDA-only and forward-only. Its kernels cannot be launched
+with :func:`warp.launch`, use :func:`warp.tid`, use Warp tiles, or use Warp's
+deterministic lowering. The tile restriction includes register and shared-memory
+tiles, tile stacks, and cooperative tile queries, including query construction and
+validity checks without advancing the query. It applies both directly and through
+user functions: the state of these operations depends on Warp's block and launch
+convention, which an external runtime does not provide.
+The existing ``"external_constant_params"`` ABI
 remains available for runtimes that bind a single Warp struct through the
 constant-memory symbol ``params``.
 

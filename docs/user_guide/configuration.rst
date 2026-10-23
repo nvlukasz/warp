@@ -261,7 +261,9 @@ Kernel-level settings can be passed as arguments to the :func:`@wp.kernel <warp.
        constant memory symbol ``params``. Both external modes are CUDA-only,
        require ``enable_backward=False``, and cannot be launched with
        :func:`warp.launch`; they also reject :func:`warp.tid`, shared-memory
-       tiles, and deterministic lowering.
+       tiles, and deterministic lowering. ``"external"`` also rejects register
+       tiles, tile stacks, and cooperative tile queries because the external block
+       geometry need not follow Warp's tile layout.
 
 .. code-block:: python
 
