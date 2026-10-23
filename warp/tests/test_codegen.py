@@ -2763,7 +2763,7 @@ class TestCodeGen(unittest.TestCase):
     def test_entry_point_abi_rejects_unknown_value(self):
         with self.assertRaisesRegex(ValueError, "must be 'warp' or 'external_constant_params'"):
 
-            @wp.kernel(module="unique", enable_backward=False, entry_point_abi="external")
+            @wp.kernel(module="unique", enable_backward=False, entry_point_abi="unrecognized")
             def invalid_kernel():
                 return
 

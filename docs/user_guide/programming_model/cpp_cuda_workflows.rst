@@ -1164,6 +1164,57 @@ Registrations are process-global and equivalent registrations are idempotent.
 Recreating a ctypes class on module reload does not make instances of the old
 and new Python classes interchangeable.
 
+External CUDA Entry Points
+--------------------------
+
+An external runtime can own CUDA launches while Warp compiles the kernel body.
+Use ``entry_point_abi="external"`` for an entry point whose arguments are exactly
+those declared in Python:
+
+.. code-block:: python
+
+    @wp.kernel(
+        name="framework_step",
+        module="unique",
+        entry_point_abi="external",
+        enable_backward=False,
+    )
+    def step(address: wp.uint64, scale: wp.float32):
+        my_addon.scale(address, scale)
+
+    my_addon.configure_module(step.module)
+    artifacts = wp.compile_aot_module(
+        step.module,
+        device="cuda:0",
+        use_ptx=False,
+        strip_hash=True,
+    )
+
+The addon supplies ``my_addon.scale`` as a registered native function and uses its
+own CUDA indexing. Load the returned CUBIN using ``cuModuleLoad`` and resolve
+``framework_step`` with ``cuModuleGetFunction``. With ``strip_hash=True``, the
+symbol uses the kernel's explicit name without a generated suffix. Without it,
+the artifact's generated source records the hashed symbol name.
+
+Pass only the declared arguments to ``cuLaunchKernel``; Warp does not add a
+launch-bounds argument, flatten the grid, insert a bounds guard, or impose a
+one-dimensional block. A kernel with no parameters accepts no launch arguments.
+Scalar and registered native-value arguments use their generated C++ value
+layout. The caller must match each argument's size and alignment; Python object
+addresses are not native argument values.
+
+The external runtime owns CUDA context compatibility, stream ordering, allocation
+lifetimes, launch dimensions, and bounds checking. Keep the loaded module and all
+referenced allocations alive until its asynchronous work completes. Captured
+pointer values refer to the current process and device; a compiled artifact does
+not transfer allocation ownership or make those pointers portable.
+
+External entry points are CUDA-only and forward-only. They cannot be launched
+with :func:`warp.launch`, use :func:`warp.tid`, use shared-memory tiles, or use
+Warp's deterministic lowering. The existing ``"external_constant_params"`` ABI
+remains available for runtimes that bind a single Warp struct through the
+constant-memory symbol ``params``.
+
 Ahead-of-Time C++/CUDA Workflows
 --------------------------------
 

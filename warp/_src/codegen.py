@@ -8126,10 +8126,19 @@ cuda_external_constant_params_kernel_template_forward = """
 """
 
 
+cuda_external_kernel_template_forward = """
+
+{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{forward_name}({forward_args})
+{{
+{forward_smem_spilling_str}{forward_body}{line_directive}}}
+
+"""
+
+
 def cuda_kernel_forward_name(kernel, name=None):
     if name is None:
         name = kernel.get_mangled_name()
-    if kernel.options.get("entry_point_abi") == "external_constant_params":
+    if kernel.options.get("entry_point_abi") in ("external", "external_constant_params"):
         return name
     return f"{name}_cuda_kernel_forward"
 
@@ -9149,39 +9158,39 @@ def codegen_kernel(kernel, device, options):
         func_line_directive = f"{line_directive}\n"
 
     entry_point_abi = kernel.options.get("entry_point_abi", "warp")
-    if entry_point_abi not in ("warp", "external_constant_params"):
+    if entry_point_abi not in ("warp", "external", "external_constant_params"):
         raise WarpCodegenError(
-            f"entry_point_abi for kernel '{kernel.key}' must be 'warp' or 'external_constant_params', got {entry_point_abi!r}"
+            f"entry_point_abi for kernel '{kernel.key}' must be 'warp' or 'external_constant_params' or 'external', got {entry_point_abi!r}"
         )
-    if entry_point_abi == "external_constant_params" and device != "cuda":
+    if entry_point_abi != "warp" and device != "cuda":
         raise WarpCodegenError(
-            f"Kernel '{kernel.key}' uses entry_point_abi='external_constant_params', which is not supported "
+            f"Kernel '{kernel.key}' uses entry_point_abi={entry_point_abi!r}, which is not supported "
             f"by the {device.upper()} backend."
         )
 
-    is_external_constant_params_entry = device == "cuda" and entry_point_abi == "external_constant_params"
-    if is_external_constant_params_entry and options["enable_backward"]:
+    is_external_entry = device == "cuda" and entry_point_abi != "warp"
+    is_external_constant_params_entry = is_external_entry and entry_point_abi == "external_constant_params"
+    if is_external_entry and options["enable_backward"]:
         raise WarpCodegenError(
-            f"Kernel '{kernel.key}' with entry_point_abi='external_constant_params' does not support backward "
+            f"Kernel '{kernel.key}' with entry_point_abi={entry_point_abi!r} does not support backward "
             "code generation; set enable_backward=False."
         )
 
-    if is_external_constant_params_entry and adj.det_meta is not None and adj.det_meta.needs_deterministic:
+    if is_external_entry and adj.det_meta is not None and adj.det_meta.needs_deterministic:
         raise WarpCodegenError(
-            f"Kernel '{kernel.key}' with entry_point_abi='external_constant_params' does not support "
-            "deterministic lowering."
+            f"Kernel '{kernel.key}' with entry_point_abi={entry_point_abi!r} does not support deterministic lowering."
         )
 
-    if is_external_constant_params_entry and (adj.uses_tid or adj.uses_tid_linear):
+    if is_external_entry and (adj.uses_tid or adj.uses_tid_linear):
         launch_index_name = "tid" if adj.uses_tid else "tid_linear"
         raise WarpCodegenError(
-            f"Kernel '{kernel.key}' with entry_point_abi='external_constant_params' cannot use "
+            f"Kernel '{kernel.key}' with entry_point_abi={entry_point_abi!r} cannot use "
             f"wp.{launch_index_name}(); the external entry point does not define dim or _idx."
         )
-    if is_external_constant_params_entry and adj.get_total_required_shared():
+    if is_external_entry and adj.get_total_required_shared():
         raise WarpCodegenError(
-            f"Kernel '{kernel.key}' with entry_point_abi='external_constant_params' cannot use shared-memory tiles; "
-            "external entry-point runtimes such as OptiX do not accept Warp's shared-memory allocator."
+            f"Kernel '{kernel.key}' with entry_point_abi={entry_point_abi!r} cannot use shared-memory tiles; "
+            "external entry points do not initialize Warp's shared-memory allocator."
         )
 
     cpu_linear_contiguous = False
@@ -9189,8 +9198,12 @@ def codegen_kernel(kernel, device, options):
         cpu_linear_contiguous = cpu_linear_contiguous_specialization_candidate(adj, options["block_dim"])
         template_forward = cpu_kernel_template_forward
         template_backward = cpu_kernel_template_backward
-    elif is_external_constant_params_entry:
-        template_forward = cuda_external_constant_params_kernel_template_forward
+    elif is_external_entry:
+        template_forward = (
+            cuda_external_constant_params_kernel_template_forward
+            if is_external_constant_params_entry
+            else cuda_external_kernel_template_forward
+        )
         template_backward = ""
     elif device == "cuda":
         if kernel.grid_stride:
@@ -9298,7 +9311,7 @@ def codegen_kernel(kernel, device, options):
 
     # build forward signature
     forward_args = []
-    if not is_external_constant_params_entry:
+    if not is_external_entry:
         forward_args.append(f"wp::launch_bounds_t<{adj.kernel_dim}> dim")
     if device == "cpu":
         forward_args.append("size_t _idx")
@@ -9316,17 +9329,17 @@ def codegen_kernel(kernel, device, options):
             "Warp struct argument."
         )
 
-    if not is_external_constant_params_entry and device != "cpu":
+    if not is_external_entry and device != "cpu":
         forward_args.extend(adj.deterministic.kernel_args())
 
-    forward_func_type = "function" if is_external_constant_params_entry else "kernel"
+    forward_func_type = "function" if is_external_entry else "kernel"
     forward_body = ""
     forward_body += adj.deterministic.kernel_locals(device)
     forward_body += codegen_func_forward(
         adj,
         func_type=forward_func_type,
         device=device,
-        grid_stride=kernel.grid_stride and not is_external_constant_params_entry,
+        grid_stride=kernel.grid_stride and not is_external_entry,
     )
     template_fmt_args.update(
         {
@@ -9343,7 +9356,7 @@ def codegen_kernel(kernel, device, options):
     )
     template += template_forward
 
-    if options["enable_backward"] and not is_external_constant_params_entry:
+    if options["enable_backward"] and not is_external_entry:
         # build reverse signature
         reverse_args = [f"wp::launch_bounds_t<{adj.kernel_dim}> dim"]
         if device == "cpu":

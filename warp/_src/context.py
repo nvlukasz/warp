@@ -1982,7 +1982,7 @@ def kernel(
     cluster_dim: int | None = None,
     module: Module | Literal["unique"] | str | None = None,
     module_options: dict[str, Any] | None = None,
-    entry_point_abi: Literal["warp", "external_constant_params"] | None = None,
+    entry_point_abi: Literal["warp", "external", "external_constant_params"] | None = None,
     grid_stride: bool | None = None,
 ):
     """
@@ -2093,11 +2093,15 @@ def kernel(
         entry_point_abi: Experimental entry-point ABI. ``"warp"`` (the
             default) is supported by CPU and CUDA and emits the regular
             :func:`warp.launch`-compatible kernel signature.
+            ``"external"`` emits a CUDA-only entry point with exactly the declared
+            arguments and no implicit launch bounds or thread indexing. The
+            external runtime owns the grid, block, argument layout, and bounds checks.
             ``"external_constant_params"`` is supported by CUDA only; it emits
             a no-argument external entry point and binds the kernel's single
             Warp struct argument to the constant-memory symbol ``params``. It
-            cannot be launched with :func:`warp.launch` and requires
-            ``enable_backward=False``. This API may change in future releases.
+            cannot be launched with :func:`warp.launch`. Both external ABIs require
+            ``enable_backward=False`` and reject :func:`warp.tid`, shared-memory
+            tiles, and deterministic lowering. This API may change in future releases.
         grid_stride: Whether to emit a grid-stride loop. ``False`` opts
             into a lean launch (no grid-stride loop) with lower per-thread
             overhead and register pressure, but the block count cannot be
@@ -2128,15 +2132,15 @@ def kernel(
             kernel_options["launch_bounds"] = launch_bounds
 
         if entry_point_abi is not None:
-            if entry_point_abi not in ("warp", "external_constant_params"):
+            if entry_point_abi not in ("warp", "external", "external_constant_params"):
                 raise ValueError(
-                    f"entry_point_abi must be 'warp' or 'external_constant_params', got {entry_point_abi!r}"
+                    f"entry_point_abi must be 'warp' or 'external_constant_params' or 'external', got {entry_point_abi!r}"
                 )
             if entry_point_abi != "warp":
                 kernel_options["entry_point_abi"] = entry_point_abi
 
-        if entry_point_abi == "external_constant_params" and enable_backward is not False:
-            raise ValueError("entry_point_abi='external_constant_params' requires enable_backward=False")
+        if entry_point_abi in ("external", "external_constant_params") and enable_backward is not False:
+            raise ValueError(f"entry_point_abi={entry_point_abi!r} requires enable_backward=False")
 
         if cuda_max_registers is not None:
             if launch_bounds is not None:
@@ -13119,8 +13123,8 @@ def get_suggested_block_size(kernel, device: DeviceLike = None) -> tuple[int, in
 
     options = kernel.module.options | kernel.options
     try:
-        if options.get("entry_point_abi", "warp") == "external_constant_params":
-            # External constant-params kernels reject shared-memory tiles during
+        if options.get("entry_point_abi", "warp") != "warp":
+            # External kernels reject shared-memory tiles during
             # code generation, so occupancy only needs the raw entry point.
             device, _module_exec, forward, _resolved_block_dim = _resolve_cuda_kernel_forward_entry_point(
                 kernel, device, None, "get_suggested_block_size"
