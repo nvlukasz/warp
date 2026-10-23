@@ -14,4 +14,5 @@ API
    :toctree: _generated
 
    add_builtin
+   add_method
    add_native_type

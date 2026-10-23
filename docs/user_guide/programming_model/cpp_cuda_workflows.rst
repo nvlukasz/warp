@@ -1011,6 +1011,62 @@ Limits when differentiating native value types
   write to differentiable arrays. Use a no-op adjoint only when no derivative
   contribution is needed.
 
+Explicit Native Methods
+-----------------------
+
+Use :func:`warp.build_experimental.add_method` to expose a native operation as
+``value.method(...)`` in kernels. This is explicit syntax for a registered C++
+free-function wrapper; Warp does not discover C++ methods or implement Python
+inheritance, virtual dispatch, or operator overloads.
+Equivalent ctypes adapters registered for the same native type share method dispatch,
+including values returned by a canonical factory or exposed through nested fields.
+
+.. code:: python
+
+    scaled = wp.experimental.build.add_method(
+        Color,
+        "scaled",
+        {"factor": wp.float32},
+        Color,
+        native_name="my_addon::scale_color",
+    )
+
+The wrapper receives the native value as its first argument, followed by the
+registered arguments. Kernels can use either ``color.scaled(2.0)`` or the returned
+function handle ``scaled(color, 2.0)``. Methods belong to the registered native
+type; two addons' distinct types can expose the same method names. Methods cannot
+shadow ctypes fields. In kernels, registered methods take precedence over
+same-named host Python methods, properties, and static attributes, including on
+captured native values. Host Python access is unchanged. Call methods on native
+values; calling them on the native type is not supported. Register methods before
+compiling consuming kernels; registration may follow their decoration. Adding a
+native type, method, external function, or overload refreshes cached compilation
+identities for consuming modules. Equivalent registrations preserve existing
+cached variants.
+
+By default, the receiver is passed by value. To modify the receiver's storage,
+register with ``mutates_self=True`` and provide a wrapper whose first argument
+is C++ ``Color&``:
+
+.. code:: python
+
+    wp.experimental.build.add_method(
+        Color,
+        "scale_in_place",
+        {"factor": wp.float32},
+        native_name="my_addon::scale_color_in_place",
+        mutates_self=True,
+    )
+
+Then ``colors[i].scale_in_place(2.0)`` updates the array element. Assigning
+``color = colors[i]`` first creates a local copy; mutating ``color`` changes that
+copy. Mutating a captured constant or a temporary function result is rejected.
+Passing a descriptor by value does not copy resources it points to; the addon
+remains responsible for resource ownership and the wrapper's side effects.
+Methods follow external-function overload rules and are non-differentiable.
+Bound method objects are not supported as callable values; pass the returned
+free-function handle with an explicit receiver instead.
+
 Complete Addon Example
 ----------------------
 

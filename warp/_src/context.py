@@ -3285,6 +3285,34 @@ def _verify_library_version(lib, library_name: str, version_symbol: str, expecte
         )
 
 
+class _ExternalBuiltinRegistration:
+    """Identify a builtin name whose first registration has not been published."""
+
+
+_external_registration_dependents = weakref.WeakKeyDictionary()
+_pending_builtin_registrations = weakref.WeakValueDictionary()
+
+
+@synchronized(_codegen_lock)
+def get_builtin_registration_dependency(name: str):
+    """Return a shared dependency token for an unresolved Warp builtin name."""
+    dependency = _pending_builtin_registrations.get(name)
+    if dependency is None:
+        dependency = _ExternalBuiltinRegistration()
+        _pending_builtin_registrations[name] = dependency
+    return dependency
+
+
+@synchronized(_codegen_lock)
+def invalidate_external_registration(dependency, *, name: str | None = None) -> None:
+    """Discard cached variants that depend on changed external dispatch metadata."""
+    dependencies = (dependency, _pending_builtin_registrations.get(name))
+    for dependency in dependencies:
+        if dependency is not None:
+            for module in tuple(_external_registration_dependents.get(dependency, ())):
+                module.unload()
+
+
 # ModuleHasher computes the module hash based on all the kernels, module options,
 # and build configuration.  For each kernel, it computes a deep hash by recursively
 # hashing all referenced functions, structs, and constants, even those defined in
@@ -3309,6 +3337,10 @@ class ModuleHasher:
 
         # avoid recursive spiral of doom (e.g., function calling an overload of itself)
         self.functions_in_progress = set()
+
+        # Record the same external contracts used by the digest, including native
+        # types that have no methods yet. Registration can then invalidate consumers.
+        self.external_dependencies = set()
 
         # all unique kernels for codegen, filtered by hash
         self.unique_kernels = {}  # (hash: kernel)
@@ -3504,6 +3536,39 @@ class ModuleHasher:
 
         return ch.digest()
 
+    def hash_native_methods(self, value_types) -> bytes:
+        """Hash method contracts reachable through the native types in an adjoint."""
+        pending = list(value_types)
+        seen = set()
+        contracts = {}
+        while pending:
+            dtype = warp._src.types.strip_reference(pending.pop())
+            if warp._src.types.is_array(dtype):
+                pending.append(dtype.dtype)
+            elif isinstance(dtype, warp._src.codegen.Struct):
+                if dtype not in seen:
+                    seen.add(dtype)
+                    pending.extend(var.type for var in dtype.vars.values())
+            elif warp._src.types.is_native_type(dtype) and dtype not in seen:
+                seen.add(dtype)
+                self.external_dependencies.add(dtype)
+                info = dtype._wp_native_type_
+                self.external_dependencies.add(info)
+                pending.extend(field_type for _, field_type in info.fields or ())
+                for name, function in info.methods.items():
+                    self.external_dependencies.add(function)
+                    contracts[(info.type_code, name)] = self.hash_builtin_function(function)
+                    for overload in function.overloads:
+                        pending.extend(overload.input_types.values())
+                        pending.append(overload.value_type)
+        if not contracts:
+            return b""
+        digest = hashlib.sha256()
+        for key, contract in sorted(contracts.items()):
+            digest.update(repr(key).encode("utf-8"))
+            digest.update(contract)
+        return digest.digest()
+
     def hash_adjoint(self, adj: warp._src.codegen.Adjoint) -> bytes:
         # NOTE: We don't cache adjoint hashes, because adjoints are always unique.
         # Even instances of generic kernels and functions have unique adjoints with
@@ -3531,12 +3596,15 @@ class ModuleHasher:
         # dicts, custom classes) captured by closures are not included in the hash.
         # Users should wrap such values with wp.static() to make them visible.
         # find referenced constants, types, and functions
-        constants, types, functions = adj.get_references()
+        constants, types, functions = adj.get_references(external_dependencies=self.external_dependencies)
+        method_types = [*adj.arg_types.values(), *types]
+        method_functions = list(functions)
 
         # hash referenced constants
         for name, value in constants.items():
             ch.update(bytes(name, "utf-8"))
             ch.update(self.get_constant_bytes(value))
+            method_types.append(warp._src.codegen.get_arg_type(value))
 
         # hash wp.static() expressions (declaration-time + deferred codegen-time)
         for k, v in itertools.chain(adj.resolved_static_expressions.items(), adj.deferred_static_expressions):
@@ -3544,14 +3612,29 @@ class ModuleHasher:
             if isinstance(v, Function):
                 if v.is_builtin():
                     ch.update(self.hash_builtin_function(v))
+                    method_functions.append(v)
                 elif v not in self.functions_in_progress:
                     ch.update(self.hash_function(v))
             else:
                 ch.update(self.get_constant_bytes(v))
+                method_types.append(warp._src.codegen.get_arg_type(v))
 
         # hash referenced types
         for t in types.keys():
             ch.update(bytes(warp._src.types.get_type_code(t), "utf-8"))
+
+        # Method calls on runtime native values resolve during code generation.
+        # Their wrappers must already participate in the cache identity, including
+        # values obtained from external functions or nested inside arrays/structs.
+        # Static expressions replace their original AST references, so collect
+        # their receiver types and callable signatures while hashing the values.
+        for f in method_functions:
+            if f.is_builtin():
+                self.external_dependencies.add(f)
+                for overload in f.overloads:
+                    method_types.extend(overload.input_types.values())
+                    method_types.append(overload.value_type)
+        ch.update(self.hash_native_methods(method_types))
 
         # hash referenced functions
         for f in functions.keys():
@@ -4551,6 +4634,7 @@ class Module:
         self.hashers = {}
         self.resolved_options = {}
         self._tid_extent_limits = {}
+        self._external_dependencies = set()
 
         # LLVM executable modules are identified using strings.  Since it's possible for multiple
         # executable versions to be loaded at the same time, we need a way to ensure uniqueness.
@@ -4800,6 +4884,14 @@ class Module:
         for ref in tuple(self.references):
             ref.dependents.discard(self)
         self.references.clear()
+        self._detach_external_dependencies()
+
+    @synchronized(_codegen_lock)
+    def _detach_external_dependencies(self):
+        """Remove registration dependencies when no cached variants remain."""
+        for dependency in self._external_dependencies:
+            _external_registration_dependents[dependency].discard(self)
+        self._external_dependencies.clear()
 
     # find kernel corresponding to a Python function
     def _find_kernel(self, func):
@@ -4901,7 +4993,17 @@ class Module:
         options = self.resolve_options(warp.config)
         self.hashers[block_dim] = ModuleHasher(self._get_live_kernels(), options)
         self.resolved_options[block_dim] = options
+        self._publish_external_dependencies()
         return self.hashers[block_dim].get_hash()
+
+    def _publish_external_dependencies(self):
+        """Track registrations used by cached variants of this module."""
+        dependencies = set().union(*(variant.external_dependencies for variant in self.hashers.values()))
+        for dependency in self._external_dependencies - dependencies:
+            _external_registration_dependents[dependency].discard(self)
+        for dependency in dependencies - self._external_dependencies:
+            _external_registration_dependents.setdefault(dependency, weakref.WeakSet()).add(self)
+        self._external_dependencies = dependencies
 
     @synchronized(_codegen_lock)
     def get_module_hash(self, block_dim: int | None = None) -> bytes:
@@ -4934,6 +5036,7 @@ class Module:
                     options = self.resolve_options(warp.config, block_dim=block_dim)
                     self.hashers[block_dim] = ModuleHasher(self._get_live_kernels(), options)
                     self.resolved_options[block_dim] = options
+                    self._publish_external_dependencies()
 
         return self.hashers[block_dim].get_hash()
 
@@ -5637,7 +5740,9 @@ class Module:
                 overload._mangled_name = None
         self.unload()
 
+    @synchronized(_codegen_lock)
     def mark_modified(self):
+        self._detach_external_dependencies()
         # clear hash data
         self.hashers = {}
         self.resolved_options = {}

@@ -11,6 +11,7 @@ See :mod:`warp.experimental` for the stability rules that apply to this module.
 """
 
 from warp._src.external_build import add_builtin as add_builtin
+from warp._src.external_build import add_method as add_method
 from warp._src.external_build import add_native_type as add_native_type
 
-__all__ = ["add_builtin", "add_native_type"]
+__all__ = ["add_builtin", "add_method", "add_native_type"]
