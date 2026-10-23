@@ -3907,6 +3907,19 @@ class ModuleBuilder:
                         f"but this module already declared params with {constant_params_ctype}."
                     )
 
+        # Reconstruct explicitly opted-in native snapshots in a properly aligned
+        # object whose lifetime has begun. ABI assertions below still apply.
+        if any(t._wp_native_type_.initializer == "bytes" for t in self.native_types):
+            source += (
+                "template <typename T, unsigned N> CUDA_CALLABLE inline T "
+                "wp_external_from_bytes(wp::initializer_array<N, wp::uint8> bytes) {\n"
+                '    static_assert(sizeof(T) == N, "Native snapshot size mismatch");\n'
+                "    T value{};\n"
+                "    memcpy(&value, bytes.storage, N);\n"
+                "    return value;\n"
+                "}\n"
+            )
+
         # Verify the host ctypes contract against the actual external C++ type.
         if any(native_type._wp_native_type_.fields for native_type in self.native_types):
             source += (

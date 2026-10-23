@@ -4954,9 +4954,17 @@ class Adjoint:
             adj.add_forward(f"{output.emit()} = {info.native_name}();")
             return output
 
+        source = None
+        if len(node.args) == 1 and not node.keywords:
+            source = adj.resolve_arg(node.args[0])
+            if types_equal(strip_reference(source.type), native_type):
+                output = adj.add_var(native_type)
+                adj.add_forward(f"{output.emit()} = {adj.load(source).emit()};")
+                return output
+
         if info.initializer != "aggregate":
             raise WarpCodegenError(
-                f"Native type '{info.native_name}' only supports default construction; "
+                f"Native type '{info.native_name}' only supports default or copy construction; "
                 "register it with initializer='aggregate' to expose field construction"
             )
 
@@ -4967,7 +4975,7 @@ class Adjoint:
                 f"Native type '{info.native_name}' expects {len(fields)} constructor arguments, got {len(node.args)}"
             )
         for name, arg_node in zip(fields, node.args, strict=False):
-            values[name] = adj.resolve_arg(arg_node)
+            values[name] = source if source is not None else adj.resolve_arg(arg_node)
         for keyword in node.keywords:
             if keyword.arg is None:
                 raise WarpCodegenError("Native type constructors do not support **kwargs")
@@ -8303,6 +8311,12 @@ def constant_str(value):
 
     elif warp._src.types.is_native_type(value_type):
         info = value_type._wp_native_type_
+        if info.initializer == "bytes":
+            data = bytes(value)
+            values = ", ".join(str(byte) for byte in data)
+            return (
+                f"wp_external_from_bytes<{info.native_name}>(wp::initializer_array<{len(data)}, wp::uint8>{{{values}}})"
+            )
         if info.initializer != "aggregate":
             raise WarpCodegenError(
                 f"Captured constants of opaque native type '{info.native_name}' are not supported; "
