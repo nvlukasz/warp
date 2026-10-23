@@ -51,12 +51,14 @@ wp.experimental.build.add_builtin(
     {"value": NativeColor, "scale": wp.float32},
     NativeColor,
     native_name="warp_test::scale",
+    is_global=True,
 )
 wp.experimental.build.add_builtin(
     "_test_native_image_handle",
     {"image": NativeImage},
     wp.uint64,
     native_name="warp_test::image_handle",
+    is_global=True,
 )
 
 external_scale = wp.experimental.build.add_builtin(
@@ -1219,6 +1221,7 @@ def test_captured_native_type_identity(test, device):
             {"value": dtype},
             wp.int32,
             native_name="warp_capture_identity::read",
+            is_global=True,
         )
 
     preamble = """
@@ -1305,6 +1308,7 @@ def test_captured_struct_type_identity(test, device):
             {"value": dtype},
             wp.int32,
             native_name="warp_nested_capture_identity::read",
+            is_global=True,
         )
 
     preamble = """
@@ -2041,6 +2045,7 @@ class TestExternalBuild(unittest.TestCase):
             {"value": wp.float32},
             wp.float32,
             native_name="external::first_target",
+            is_global=True,
         )
 
         @wp.kernel(module="unique")
@@ -2371,12 +2376,14 @@ wp.experimental.build.add_builtin(
     {"x": wp.float32},
     wp.float32,
     native_name="warp_test_preamble_double",
+    is_global=True,
 )
 wp.experimental.build.add_builtin(
     "warp_test_preamble_cast",
     {"value": wp.int32},
     wp.float32,
     native_name="warp_test::preamble_cast",
+    is_global=True,
 )
 
 add_function_test(
