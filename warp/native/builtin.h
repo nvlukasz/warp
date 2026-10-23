@@ -21,6 +21,13 @@
 #define CUDA_CALLABLE_DEVICE __device__
 #endif
 
+// A private placement tag avoids depending on <new> or colliding with framework overloads.
+struct wp_copy_placement {
+    void* address;
+};
+CUDA_CALLABLE inline void* operator new(decltype(sizeof(0)), wp_copy_placement storage) { return storage.address; }
+CUDA_CALLABLE inline void operator delete(void*, wp_copy_placement) { }
+
 // Cross-compiler inline control for generated functions and native helpers.
 // CUDA compilation uses Clang-style attributes because Warp's JIT omits the
 // toolkit header that normally defines __noinline__ and __forceinline__.
@@ -1935,22 +1942,36 @@ adj_where(const C& cond, const TA& a, const TB& b, C& adj_cond, TA& adj_a, TB& a
         adj_b += adj_ret;
 }
 
+// Copy before reusing destination storage, including self/overlapping copies.
+// Trivial copyability includes trivial destruction, so replacement preserves references to the storage.
+template <typename T> CUDA_CALLABLE inline void copy_construct(T& dest, T source)
+{
+    static_assert(__is_trivially_copyable(T), "Value replacement requires a trivially copyable type");
+    ::new (wp_copy_placement { &dest }) T(source);
+}
+
+template <typename T> CUDA_CALLABLE inline void assign(T& dest, const T& src)
+{
+    if constexpr (__is_assignable(T&, const T&))
+        dest = src;
+    else
+        copy_construct(dest, src);
+}
+
 template <typename T> CUDA_CALLABLE inline T copy(const T& src) { return src; }
 
 template <typename T> CUDA_CALLABLE inline void adj_copy(const T& src, T& adj_src, T& adj_dest)
 {
     adj_src += adj_dest;
-    adj_dest = T {};
+    assign(adj_dest, T {});
 }
-
-template <typename T> CUDA_CALLABLE inline void assign(T& dest, const T& src) { dest = src; }
 
 template <typename T> CUDA_CALLABLE inline void adj_assign(T& dest, const T& src, T& adj_dest, T& adj_src)
 {
     // this is generally a non-differentiable operation since it violates SSA,
     // except in read-modify-write statements which are reversible through backpropagation
-    adj_src = adj_dest;
-    adj_dest = T {};
+    assign(adj_src, adj_dest);
+    assign(adj_dest, T {});
 }
 
 

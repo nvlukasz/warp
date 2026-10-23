@@ -3181,6 +3181,10 @@ def _verify_library_version(lib, library_name: str, version_symbol: str, expecte
 # using get_hash().  In addition, the ModuleHasher takes care of filtering out
 # duplicate kernels for codegen (see get_unique_kernels()).
 class ModuleHasher:
+    # Bump when cached module metadata gains fields required for safe execution
+    # or export. Older artifacts then rebuild without user cache maintenance.
+    METADATA_VERSION = 1
+
     def __init__(self, kernels, options):
         # Hashing another block-size variant can change the shared Kernel.hash
         # (e.g. when deferred statics depend on tile lengths). Preserve this
@@ -3199,6 +3203,7 @@ class ModuleHasher:
 
         # start hashing the module
         ch = hashlib.sha256()
+        ch.update(f"module_metadata:{self.METADATA_VERSION}".encode())
 
         # module grid-stride default; hash_kernel folds each kernel's effective value
         default_grid_stride = options.get("default_grid_stride", False)
@@ -3590,6 +3595,9 @@ class ModuleBuilder:
         elif isinstance(var_type, warp._src.codegen.Struct):
             for var in var_type.vars.values():
                 self._collect_native_types(var.type)
+        elif isinstance(var_type, warp._src.types.tuple_t):
+            for field_type in var_type.types:
+                self._collect_native_types(field_type)
 
     @staticmethod
     def _kernel_has_invalid_return_annotation(kernel):
@@ -3827,6 +3835,35 @@ class ModuleBuilder:
             adj.max_required_extra_shared_memory_backward = required
             folded.add(adj)
 
+    @staticmethod
+    def _uses_native_byte_snapshots(adj, visited=None):
+        """Find typed snapshots in this kernel and its generated callees."""
+        if visited is None:
+            visited = set()
+        if adj in visited:
+            return False
+        visited.add(adj)
+
+        def contains_snapshot(value):
+            """Find byte snapshots recursively in native aggregates and Warp structs."""
+            if warp._src.types.is_native_type(type(value)):
+                info = type(value)._wp_native_type_
+                return info.initializer == "bytes" or any(
+                    contains_snapshot(getattr(value, name)) for name, _ in (info.fields or ())
+                )
+            if isinstance(value, warp._src.codegen.StructInstance):
+                return any(contains_snapshot(getattr(value, name)) for name in value._cls.vars)
+            return False
+
+        if any(contains_snapshot(var.constant) for var in adj.variables if var.constant is not None):
+            return True
+        return any(
+            ModuleBuilder._uses_native_byte_snapshots(function.adj, visited)
+            for callee in adj.called_user_functions
+            for function in (callee, callee.custom_grad_func, callee.custom_replay_func)
+            if function is not None
+        )
+
     def build_meta(self):
         meta = {}
 
@@ -3835,6 +3872,9 @@ class ModuleBuilder:
             backward_name = warp._src.codegen.cuda_kernel_backward_name(kernel)
             options = self.options | kernel.options
 
+            meta[kernel.get_mangled_name() + "_has_native_byte_snapshots"] = self._uses_native_byte_snapshots(
+                kernel.adj
+            )
             meta[forward_name + "_smem_bytes"] = kernel.adj.get_total_required_shared()
             if options["enable_backward"] and options.get("entry_point_abi", "warp") == "warp":
                 meta[backward_name + "_smem_bytes"] = kernel.adj.get_total_required_shared_backward()
@@ -3906,6 +3946,18 @@ class ModuleBuilder:
                         f"Kernel '{kernel.key}' uses constant params type {ctype}, "
                         f"but this module already declared params with {constant_params_ctype}."
                     )
+
+        if self.native_types:
+            source += (
+                "template <typename T> CUDA_CALLABLE inline void wp_external_copy_if_active(\n"
+                "    wp::det_ctx& ctx, T& dest, T source) {\n"
+                "#ifdef __CUDA_ARCH__\n"
+                "    if (ctx.phase == 0 && wp::deterministic::is_global_store_target(&dest)\n"
+                "        && !wp::deterministic::is_counter_store_target(ctx, &dest)) return;\n"
+                "#endif\n"
+                "    wp::copy_construct(dest, source);\n"
+                "}\n"
+            )
 
         # Reconstruct explicitly opted-in native snapshots in a properly aligned
         # object whose lifetime has begun. ABI assertions below still apply.
@@ -11300,6 +11352,9 @@ def pack_arg(kernel, arg_type, arg_name, value, device, adjoint=False):
             except Exception as e:
                 raise ValueError(f"Failed to convert argument for param {arg_name} to {type_str(arg_type)}") from e
 
+    elif warp._src.types.is_native_type(arg_type):
+        return warp._src.types.native_value_to_ctype(value, arg_type)
+
     elif issubclass(arg_type, ctypes.Structure):
         # ctypes Structure types (like texture1d_t, texture2d_t, texture3d_t)
         if isinstance(value, arg_type):
@@ -14918,7 +14973,9 @@ def capture_save(
           driver, and compiler compatibility is checked at load time.
 
     Raises:
-        RuntimeError: If ``source_fallback=True`` and any captured CUDA module
+        RuntimeError: If a captured kernel embeds a native byte snapshot, whose
+          opaque representation cannot be safely relocated, or if
+          ``source_fallback=True`` and any captured CUDA module
           has missing or changed generated source, an unverified binary name
           (for example, ``strip_hash=True``), or a source-recompilation
           dependency that cannot be packaged: caller-provided CUDA include
@@ -14953,6 +15010,31 @@ def capture_save(
         raise RuntimeError("Graph has no APIC recording state.")
 
     state = graph.apic_state
+
+    unknown_snapshot_kernels = sorted(
+        info["kernel_key"]
+        for info in apic_capture.collected_kernels.values()
+        if info.get("has_native_byte_snapshots") is None
+    )
+    if unknown_snapshot_kernels:
+        raise RuntimeError(
+            "APIC: Cannot verify captured native byte snapshots for kernels whose compiled metadata "
+            "predates snapshot portability checks: " + ", ".join(unknown_snapshot_kernels) + ". "
+            "Rebuild these modules in a new kernel cache directory and capture the graph again."
+        )
+
+    snapshot_kernels = sorted(
+        info["kernel_key"]
+        for info in apic_capture.collected_kernels.values()
+        if info.get("has_native_byte_snapshots", False)
+    )
+    if snapshot_kernels:
+        raise RuntimeError(
+            "APIC: Cannot serialize kernels containing captured native byte snapshots "
+            "(initializer='bytes'): " + ", ".join(snapshot_kernels) + ". "
+            "Their representation may contain process-local addresses that cannot be relocated. "
+            "Pass supported values as kernel arguments instead. Same-process graph replay and AOT compilation remain available."
+        )
 
     cuda_sources = {}
     if source_fallback and graph.device.is_cuda:

@@ -36,13 +36,13 @@ class NativeImage(ctypes.Structure):
 wp.experimental.build.add_native_type(
     NativeColor,
     native_name="warp_test::Color",
-    fields={"r": wp.float32, "g": wp.float32, "b": wp.float32},
+    fields="auto",
     initializer="aggregate",
 )
 wp.experimental.build.add_native_type(
     NativePixel,
     native_name="warp_test::Pixel",
-    fields={"color": NativeColor, "index": wp.int32},
+    fields="auto",
     initializer="aggregate",
 )
 wp.experimental.build.add_native_type(NativeImage, native_name="warp_test::Image")
@@ -2131,6 +2131,79 @@ class TestExternalBuild(unittest.TestCase):
                 fields={"first": wp.float32},
                 initializer="aggregate",
             )
+
+    def test_inferred_native_fields_match_explicit_registration(self):
+        """Infer scalar storage without conflating half floats or nested schemas."""
+        storage = [
+            ("flag", ctypes.c_bool, wp.bool),
+            ("i8", ctypes.c_int8, wp.int8),
+            ("u8", ctypes.c_uint8, wp.uint8),
+            ("i16", ctypes.c_int16, wp.int16),
+            ("u16", ctypes.c_uint16, wp.uint16),
+            ("i32", ctypes.c_int32, wp.int32),
+            ("u32", ctypes.c_uint32, wp.uint32),
+            ("i64", ctypes.c_int64, wp.int64),
+            ("u64", ctypes.c_uint64, wp.uint64),
+            ("f32", ctypes.c_float, wp.float32),
+            ("f64", ctypes.c_double, wp.float64),
+            ("color", NativeColor, NativeColor),
+            ("long_alias", ctypes.c_long, wp.int64 if ctypes.sizeof(ctypes.c_long) == 8 else wp.int32),
+        ]
+
+        class InferredValue(ctypes.Structure):
+            _fields_ = [(name, ctype) for name, ctype, _ in storage]
+
+        wp.build_experimental.add_native_type(
+            InferredValue, native_name="warp_test::InferredValue", fields="auto", initializer="aggregate"
+        )
+        # Explicit and inferred schemas have identical registration and cache identity.
+        self.assertIs(
+            wp.build_experimental.add_native_type(
+                InferredValue,
+                native_name="warp_test::InferredValue",
+                fields={name: dtype for name, _, dtype in storage},
+                initializer="aggregate",
+            ),
+            InferredValue,
+        )
+        self.assertEqual(InferredValue._wp_native_type_.fields, tuple((name, dtype) for name, _, dtype in storage))
+
+    def test_inferred_native_fields_reject_ambiguous_storage(self):
+        """Require an explicit contract for pointers, arrays, and unknown layouts."""
+
+        class Unregistered(ctypes.Structure):
+            _fields_ = [("value", ctypes.c_float)]
+
+        for storage in (
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_float * 3,
+            ctypes.c_char,
+            Unregistered,
+        ):
+            with self.subTest(storage=storage):
+
+                class Unsupported(ctypes.Structure):
+                    _fields_ = [("value", storage)]
+
+                with self.assertRaisesRegex(TypeError, "Cannot infer Warp type.*'value'.*explicit fields"):
+                    wp.build_experimental.add_native_type(
+                        Unsupported, native_name="warp_test::UnsupportedInference", fields="auto"
+                    )
+                self.assertFalse(hasattr(Unsupported, "_wp_native_type_"))
+
+        class BitField(ctypes.Structure):
+            _fields_ = [("value", ctypes.c_uint32, 2)]
+
+        class Inherited(Unregistered):
+            _fields_ = (("other", ctypes.c_float),)
+
+        for ctype, message in ((BitField, "Bit-field"), (Inherited, "inherited ctypes fields")):
+            with self.subTest(ctype=ctype), self.assertRaisesRegex(TypeError, message):
+                wp.build_experimental.add_native_type(ctype, native_name="warp_test::InvalidInference", fields="auto")
+
+        with self.assertRaisesRegex(TypeError, "fields must be a mapping, 'auto', or None"):
+            wp.build_experimental.add_native_type(Unregistered, native_name="warp_test::InvalidInference", fields="all")
 
     def test_padded_native_type_numpy_roundtrip(self):
         """Verify padded native arrays round-trip through Warp's NumPy output."""

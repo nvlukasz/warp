@@ -467,6 +467,25 @@ def _aggregate_vars(var_type):
     return var_type.vars
 
 
+def type_requires_native_copy(var_type):
+    """Identify value storage whose native members may delete C++ copy assignment."""
+    if warp._src.types.is_native_type(var_type):
+        return True
+    if isinstance(var_type, Struct):
+        return any(type_requires_native_copy(var.type) for var in var_type.vars.values())
+    if isinstance(var_type, tuple_t):
+        return any(type_requires_native_copy(t) for t in var_type.types)
+    # References and array descriptors copy their addresses, not their pointees.
+    return False
+
+
+def format_value_assignment(destination, source, value_type):
+    """Transfer a value without requiring native members to be copy-assignable."""
+    if type_requires_native_copy(value_type):
+        return f"wp::copy_construct({destination}, {source});"
+    return f"{destination} = {source};"
+
+
 def _make_struct_field_constructor(field: str, var_type: type):
     if isinstance(var_type, Struct):
         return lambda ctype: var_type.instance_type(ctype=getattr(ctype, field))
@@ -630,9 +649,7 @@ def _make_struct_field_setter(cls, field: str, var_type: type):
     def set_native_value(inst, value):
         if value is None:
             value = var_type()
-        if not isinstance(value, var_type):
-            raise TypeError(f"Struct field '{field}' expects {var_type.__name__}, got {type(value).__name__}")
-        setattr(inst._ctype, field, value)
+        setattr(inst._ctype, field, warp._src.types.native_value_to_ctype(value, var_type))
 
     def set_vector_value(inst, value):
         # vector/matrix type, e.g. vec3
@@ -3372,9 +3389,13 @@ class Adjoint:
         # Function-valued arguments follow that selection too, including when
         # the enclosing native implementation invokes them during its adjoint.
         call_outputs = output_list if len(output_list) > 1 else []
-        assignment = f"var_{output} = " if len(output_list) == 1 else ""
         forward_args = adj.format_forward_call_args(fwd_args + det_args + call_outputs, use_initializer_list)
-        forward_call = f"{assignment}{func.namespace}{func_name}({forward_args});"
+        forward_call = f"{func.namespace}{func_name}({forward_args})"
+        forward_call = (
+            format_value_assignment(output.emit(), forward_call, output.type)
+            if len(output_list) == 1
+            else forward_call + ";"
+        )
         if func.skip_replay:
             replay_call = forward_call
         elif (
@@ -3393,7 +3414,17 @@ class Adjoint:
             replay_args = adj.format_forward_call_args(
                 fwd_args + replay_det_args + call_outputs, use_initializer_list, replay=True
             )
-            replay_call = f"{assignment}{replay_name}({replay_args});"
+            replay_call = f"{replay_name}({replay_args})"
+            replay_call = (
+                format_value_assignment(output.emit(), replay_call, output.type)
+                if len(output_list) == 1
+                else replay_call + ";"
+            )
+
+        if return_type is None:
+            native_store = adj.format_native_store(func, fwd_args)
+            if native_store is not None:
+                forward_call = replay_call = native_store
 
         forward_call, replay_call = adj.deterministic.wrap_unintercepted_side_effect_atomic(
             func, forward_call, replay_call, return_value_used=return_value_used
@@ -3491,6 +3522,23 @@ class Adjoint:
         adj.alloc_shared_extra_backward(extra_shared_memory * 2)
 
         return return_value(output)
+
+    def format_native_store(adj, func, args, *, guarded=False):
+        """Lower builtin storage writes through the common native value-transfer rule."""
+        if not func.is_builtin() or func.key not in ("assign", "store", "array_store"):
+            return None
+        if not type_requires_native_copy(args[-1].type):
+            return None
+        expressions = adj.format_args("var", args)
+        if func.key == "array_store":
+            destination = f"wp::index({', '.join(expressions[:-1])})"
+        elif func.key == "store":
+            destination = f"*({expressions[0]})"
+        else:
+            destination = expressions[0]
+        if guarded:
+            return f"wp_external_copy_if_active(det_ctx, {destination}, {expressions[-1]});"
+        return format_value_assignment(destination, expressions[-1], args[-1].type)
 
     def add_builtin_call(adj, func_name, args, min_outputs=None, return_value_used=True):
         func = warp._src.context.builtin_functions[func_name]
@@ -3665,26 +3713,31 @@ class Adjoint:
                 adj.called_user_functions.setdefault(func, None)
             fwd_output_vars = [adj.add_var(typ) for typ in return_types]
             call_outputs = fwd_output_vars if len(return_types) > 1 else []
-            assignment = f"{fwd_output_vars[0].emit()} = " if len(return_types) == 1 else ""
             arg_str = ", ".join(arg.emit() for arg in (*fwd_args_loaded, *call_outputs))
             replay_name = adj.replay_function(func)
-            adj.add_forward(
-                f"{assignment}{func.namespace}{func.native_func}({arg_str});",
-                replay=f"{assignment}{replay_name}({arg_str});",
-            )
+            forward_call = f"{func.namespace}{func.native_func}({arg_str})"
+            replay_call = f"{replay_name}({arg_str})"
+            if len(return_types) == 1:
+                fwd_out = fwd_output_vars[0]
+                forward_call = format_value_assignment(fwd_out.emit(), forward_call, fwd_out.type)
+                replay_call = format_value_assignment(fwd_out.emit(), replay_call, fwd_out.type)
+            else:
+                forward_call += ";"
+                replay_call += ";"
+            adj.add_forward(forward_call, replay=replay_call)
 
         # Create local variables for adjoint inputs initialized to 0
         adj_input_vars = []
         for typ in input_types.values():
             local_var = adj.add_var(typ)
-            adj.add_forward(f"{local_var.emit()} = {{}};")  # Zero-initialize
+            adj.add_forward(format_value_assignment(local_var.emit(), "{}", typ))
             adj_input_vars.append(local_var)
 
         # Create local variable(s) for adjoint return initialized to 1.0
         adj_ret_vars = []
         for ret_type in return_types:
             local_var = adj.add_var(ret_type)
-            adj.add_forward(f"{local_var.emit()} = {local_var.ctype()}(1);")
+            adj.add_forward(format_value_assignment(local_var.emit(), f"{local_var.ctype()}(1)", ret_type))
             adj_ret_vars.append(local_var)
 
         # Build arguments for calling the adjoint function.
@@ -3720,7 +3773,9 @@ class Adjoint:
             )
             ctypes_str = ", ".join(Var.type_to_ctype(t) for t in input_types.values())
             adj_returns = ", ".join(v.emit() for v in adj_input_vars)
-            adj.add_forward(f"{result_var.emit()} = wp::tuple_t<{ctypes_str}>({adj_returns});")
+            adj.add_forward(
+                format_value_assignment(result_var.emit(), f"wp::tuple_t<{ctypes_str}>({adj_returns})", result_var.type)
+            )
             return result_var
 
     def add_return(adj, var):
@@ -3733,7 +3788,7 @@ class Adjoint:
                 adj.add_reverse("adj_" + str(var[0]) + " += adj_ret;")
         else:
             for i, v in enumerate(var):
-                adj.add_forward(f"ret_{i} = {v.emit()};")
+                adj.add_forward(format_value_assignment(f"ret_{i}", v.emit(), v.type))
                 if not adj.type_contains_native_value(v.type):
                     adj.add_reverse(f"adj_{v} += adj_ret_{i};")
             adj.add_forward("return;", f"goto label{adj.label_count};")
@@ -3851,8 +3906,8 @@ class Adjoint:
                 # references storage owned by another tile (typically a
                 # loop-invariant accumulator). Resetting here would corrupt that
                 # storage and null the alias pointers in this local handle.
-            else:
-                reverse.append(adj.indentation + f"\t{i.emit_adj()} = {{}};")
+            elif not adj.type_contains_native_value(i.type):
+                reverse.append(adj.indentation + "\t" + format_value_assignment(i.emit_adj(), "{}", i.type))
 
         # replay
         for i in body_block.body_replay:
@@ -3925,8 +3980,8 @@ class Adjoint:
                 # references storage owned by another tile (typically a
                 # loop-invariant accumulator). Resetting here would corrupt that
                 # storage and null the alias pointers in this local handle.
-            else:
-                reverse.append(f"{i.emit_adj()} = {{}};")
+            elif not adj.type_contains_native_value(i.type):
+                reverse.append(format_value_assignment(i.emit_adj(), "{}", i.type))
 
         # replay
         for i in body_block.body_replay:
@@ -4220,6 +4275,8 @@ class Adjoint:
             return True
         if is_array(var_type):
             return Adjoint.type_contains_native_value(var_type.dtype)
+        if isinstance(var_type, tuple_t):
+            return any(Adjoint.type_contains_native_value(t) for t in var_type.types)
         return False
 
     def emit_Attribute(adj, node, aggregate=None, *, as_target=False):
@@ -4234,7 +4291,15 @@ class Adjoint:
                 # this case may occur when the attribute is a constant, e.g.: `IntEnum.A.value`
                 if warp._src.types.is_native_type(type(aggregate.constant)):
                     try:
-                        return adj.add_constant(getattr(aggregate.constant, node.attr))
+                        value = getattr(aggregate.constant, node.attr)
+                        field = _aggregate_vars(aggregate.type).get(node.attr)
+                        field_type = field.type if field is not None else None
+                        if field_type is warp._src.types.handle:
+                            field_type = warp._src.types.uint64
+                        if field_type in warp._src.types.scalar_and_bool_types:
+                            # ctypes unwraps scalar fields to Python values; retain the declared native type.
+                            value = field_type(getattr(value, "value", value))
+                        return adj.add_constant(value)
                     except AttributeError as e:
                         raise WarpCodegenAttributeError(
                             f"Native type '{type(aggregate.constant).__name__}' has no field '{node.attr}'"
@@ -4947,11 +5012,11 @@ class Adjoint:
         return result
 
     def emit_native_type_constructor(adj, native_type, node):
-        """Emit default or explicitly enabled aggregate construction."""
+        """Emit native default, copy, or explicitly enabled aggregate construction."""
         info = native_type._wp_native_type_
         if not node.args and not node.keywords:
             output = adj.add_var(native_type)
-            adj.add_forward(f"{output.emit()} = {info.native_name}();")
+            adj.add_forward(format_value_assignment(output.emit(), f"{info.native_name}()", native_type))
             return output
 
         source = None
@@ -4959,7 +5024,8 @@ class Adjoint:
             source = adj.resolve_arg(node.args[0])
             if types_equal(strip_reference(source.type), native_type):
                 output = adj.add_var(native_type)
-                adj.add_forward(f"{output.emit()} = {adj.load(source).emit()};")
+                source_expr = f"*({source.emit()})" if is_reference(source.type) else source.emit()
+                adj.add_forward(format_value_assignment(output.emit(), source_expr, native_type))
                 return output
 
         if info.initializer != "aggregate":
@@ -5002,7 +5068,7 @@ class Adjoint:
             args.append(value.emit())
 
         output = adj.add_var(native_type)
-        adj.add_forward(f"{output.emit()} = {info.native_name}{{{', '.join(args)}}};")
+        adj.add_forward(format_value_assignment(output.emit(), f"{info.native_name}{{{', '.join(args)}}}", native_type))
         return output
 
     def emit_Call(adj, node, return_value_used=True):
@@ -5829,7 +5895,7 @@ class Adjoint:
                 f"with value of different type ({value_type})"
             )
 
-        adj.add_forward(f"*{ref_var.emit()} = {value.emit()};")
+        adj.add_forward(format_value_assignment(f"*{ref_var.emit()}", value.emit(), value.type))
 
     def _struct_array_field_paths(
         adj,
@@ -6069,7 +6135,7 @@ class Adjoint:
                 adjoint_target = adj.make_adjoint_target_var(src_var)
                 if adjoint_target is None:
                     return
-                adj.add_forward(f"{adjoint_target.emit()} = {rhs.emit()};")
+                adj.add_forward(format_value_assignment(adjoint_target.emit(), rhs.emit(), adjoint_target.type))
                 return
 
             # Materialize an rhs reference (e.g. ``src[j]`` -> ``address(src, j)``)
@@ -6362,7 +6428,7 @@ class Adjoint:
         slot_accessor = f"[&](auto& _e) -> auto& {{ return _e{slot.access}; }}"
         if operation is None:
             slot_lvalue = f"wp::index({array_expression}, {index_expressions}){slot.access}"
-            forward_statement = adj.deterministic.wrap_slot_store(slot_lvalue, rhs.emit())
+            forward_statement = adj.deterministic.wrap_slot_store(slot_lvalue, rhs.emit(), slot.type)
             adj.deterministic.mark_store_target(array_root)
             reverse_operation = "store"
         else:
@@ -6386,10 +6452,11 @@ class Adjoint:
             reverse_operation = f"atomic_{operation}"
 
         adj.add_forward(forward_statement, replay=f"// {forward_statement}")
-        adj.add_reverse(
-            f"wp::adj_array_{reverse_operation}_slot({array_expression}, {adj.array_slot_adjoint(array_root)}, "
-            f"{rhs.emit_adj()}, {slot_accessor}, {index_expressions});"
-        )
+        if not adj.type_contains_native_value(slot.type):
+            adj.add_reverse(
+                f"wp::adj_array_{reverse_operation}_slot({array_expression}, {adj.array_slot_adjoint(array_root)}, "
+                f"{rhs.emit_adj()}, {slot_accessor}, {index_expressions});"
+            )
         adj._mark_array_write(array_root)
         return True
 
@@ -6620,9 +6687,12 @@ class Adjoint:
                     f"Error, assigning to struct field `{lhs.attr}` ({attr_var.type}) with different type ({rhs.type})"
                 )
 
-            adj.add_forward(f"{aggregate.emit()}.{attr_var.label} = {rhs.emit()};")
+            adj.add_forward(format_value_assignment(f"{aggregate.emit()}.{attr_var.label}", rhs.emit(), attr_var.type))
 
-            adj.add_reverse(f"{aggregate.emit_adj()}.{attr_var.label} = {{}};")
+            if not adj.type_contains_native_value(attr_var.type):
+                adj.add_reverse(
+                    format_value_assignment(f"{aggregate.emit_adj()}.{attr_var.label}", "{}", attr_var.type)
+                )
             if adj.is_differentiable_value_type(attr_var.type):
                 adj.add_reverse(f"{rhs.emit_adj()} += {aggregate.emit_adj()}.{attr_var.label};")
 
@@ -6896,7 +6966,7 @@ class Adjoint:
                 adjoint_target = adj.make_adjoint_target_var(src_var)
                 if adjoint_target is None:
                     return
-                adj.add_forward(f"{adjoint_target.emit()} = {result.emit()};")
+                adj.add_forward(format_value_assignment(adjoint_target.emit(), result.emit(), adjoint_target.type))
                 return
 
             target, indices = adj.eval_subscript(lhs, as_target=True)
@@ -8370,6 +8440,10 @@ def codegen_struct(struct, device="cpu", indent_size=4, include_tile_helpers=Fal
     body = []
     indent_block = " " * indent_size
 
+    def field_assignment(destination, source, field_type):
+        """Format a struct helper transfer through the common assignment policy."""
+        return f"{indent_block}{format_value_assignment(destination, source, field_type)}\n"
+
     def field_type_supports_tile_value_ops(field_type):
         return type_is_value(field_type) or type_is_struct(field_type)
 
@@ -8427,29 +8501,37 @@ def codegen_struct(struct, device="cpu", indent_size=4, include_tile_helpers=Fal
         if not warp._src.types.is_native_type(var.type):
             atomic_add_body.append(f"{indent_block}{namespace}adj_atomic_add(&p->{label}, t.{label});\n")
         if field_type_supports_tile_descriptor_shuffle(var.type):
-            atomic_add_forward_body.append(f"{indent_block}old.{label} = p->{label};\n")
-            shuffle_down_body.append(f"{indent_block}ret.{label} = wp::warp_shuffle_down(val.{label}, offset, mask);\n")
-            shuffle_xor_body.append(f"{indent_block}ret.{label} = wp::warp_shuffle_xor(val.{label}, lane_mask);\n")
+            atomic_add_forward_body.append(field_assignment(f"old.{label}", f"p->{label}", var.type))
+            shuffle_down_body.append(
+                field_assignment(f"ret.{label}", f"wp::warp_shuffle_down(val.{label}, offset, mask)", var.type)
+            )
+            shuffle_xor_body.append(
+                field_assignment(f"ret.{label}", f"wp::warp_shuffle_xor(val.{label}, lane_mask)", var.type)
+            )
         elif field_type_supports_tile_value_ops(var.type):
             if field_type_accumulates(var.type):
                 atomic_add_forward_body.append(
-                    f"{indent_block}old.{label} = {namespace}atomic_add(&p->{label}, t.{label});\n"
+                    field_assignment(f"old.{label}", f"{namespace}atomic_add(&p->{label}, t.{label})", var.type)
                 )
             else:
                 # No CUDA atomic add for this scalar type (e.g. bool, [u]int8/16); the field
                 # rides along with the struct value but is not accumulated.
-                atomic_add_forward_body.append(f"{indent_block}old.{label} = p->{label};\n")
+                atomic_add_forward_body.append(field_assignment(f"old.{label}", f"p->{label}", var.type))
             shuffle_namespace = "" if type_is_struct(var.type) else "wp::"
             shuffle_down_body.append(
-                f"{indent_block}ret.{label} = {shuffle_namespace}warp_shuffle_down(val.{label}, offset, mask);\n"
+                field_assignment(
+                    f"ret.{label}", f"{shuffle_namespace}warp_shuffle_down(val.{label}, offset, mask)", var.type
+                )
             )
             shuffle_xor_body.append(
-                f"{indent_block}ret.{label} = {shuffle_namespace}warp_shuffle_xor(val.{label}, lane_mask);\n"
+                field_assignment(
+                    f"ret.{label}", f"{shuffle_namespace}warp_shuffle_xor(val.{label}, lane_mask)", var.type
+                )
             )
         else:
-            atomic_add_forward_body.append(f"{indent_block}old.{label} = p->{label};\n")
-            shuffle_down_body.append(f"{indent_block}ret.{label} = val.{label};\n")
-            shuffle_xor_body.append(f"{indent_block}ret.{label} = val.{label};\n")
+            atomic_add_forward_body.append(field_assignment(f"old.{label}", f"p->{label}", var.type))
+            shuffle_down_body.append(field_assignment(f"ret.{label}", f"val.{label}", var.type))
+            shuffle_xor_body.append(field_assignment(f"ret.{label}", f"val.{label}", var.type))
 
         prefix = f"{indent_block}," if forward_initializers else ":"
         forward_initializers.append(f"{indent_block}{prefix} {label}{{{label}}}\n")
@@ -8464,7 +8546,7 @@ def codegen_struct(struct, device="cpu", indent_size=4, include_tile_helpers=Fal
         if field_type_accumulates(var.type):
             prefix_add_body.append(f"{indent_block}this->{label} += rhs.{label};\n")
             prefix_sub_body.append(f"{indent_block}this->{label} -= rhs.{label};\n")
-            prefix_neg_body.append(f"{indent_block}ret.{label} = -ret.{label};\n")
+            prefix_neg_body.append(field_assignment(f"ret.{label}", f"-ret.{label}", var.type))
 
     # reverse args; the trailing adjoint is not named adj_<something> so that it
     # cannot collide with the per-field adj_<field> parameters

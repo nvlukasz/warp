@@ -1000,8 +1000,15 @@ class DeterministicCodegen:
             or self.adj.det_meta.has_side_effect_store
         )
 
-    def wrap_slot_store(self, slot_lvalue: str, value_expr: str) -> str:
+    def wrap_slot_store(self, slot_lvalue: str, value_expr: str, value_type=None) -> str:
         """Return a deterministic-context guarded slot-store statement."""
+        from warp._src.codegen import format_value_assignment, type_requires_native_copy  # noqa: PLC0415
+
+        if type_requires_native_copy(value_type):
+            if self.needs_store_guard():
+                self.adj.det_meta.needs_context = True
+                return f"wp_external_copy_if_active(det_ctx, {slot_lvalue}, {value_expr});"
+            return format_value_assignment(slot_lvalue, value_expr, value_type)
         if self.needs_store_guard():
             self.adj.det_meta.needs_context = True
             return f"WP_DET_SLOT_STORE_IF_ACTIVE(det_ctx, {slot_lvalue}, {value_expr});"
@@ -1826,9 +1833,13 @@ def _add_deterministic_array_store(adj, target, indices, rhs):
     store_args = adj.format_forward_call_args(fwd_args, use_initializer_list)
     guarded_store_call = f"WP_DET_STORE_IF_ACTIVE(det_ctx, {store_args});"
     replay_store_call = f"{store_func.namespace}{func_name}({store_args});"
+    native_store = adj.format_native_store(store_func, fwd_args, guarded=True)
+    if native_store is not None:
+        guarded_store_call = native_store
+        replay_store_call = adj.format_native_store(store_func, fwd_args)
     adj.add_forward(guarded_store_call, replay=replay_store_call)
 
-    if store_func.is_differentiable:
+    if store_func.is_differentiable and not adj.type_contains_native_value(rhs.type):
         adj_args = tuple(strip_reference(x) for x in func_args)
         arg_str = adj.format_reverse_call_args(
             fwd_args,
