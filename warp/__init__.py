@@ -380,6 +380,7 @@ from warp._src.context import synchronize_device as synchronize_device
 # category: Module Management
 
 from warp._src.context import set_module_options as set_module_options
+from warp._src.context import set_module_build_options as set_module_build_options
 from warp._src.context import get_module_options as get_module_options
 
 from warp._src.context import get_module as get_module
