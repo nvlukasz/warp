@@ -518,6 +518,78 @@ of their inputs. ``merged()`` appends every supplied set, so use
 ``set_module_build_options()`` for repeated addon configuration. Both operations
 preserve intentional repeated includes within an option set.
 
+Dependency Forms and Addon Ownership
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The supported dependency forms are:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
+
+   * - Dependency
+     - Declaration
+     - Ownership
+   * - Definitions in CPU/CUDA headers
+     - Include directories, preambles, and ``extra_build_dependencies``
+     - Warp compiles the visible definitions into its kernel module.
+   * - Virtual CUDA headers
+     - ``extra_cuda_headers``
+     - Warp supplies the explicit, module-scoped sources to NVRTC.
+   * - A host runtime loaded by the addon
+     - The addon's loader, for example ``ctypes.CDLL``
+     - The addon deploys and retains the library, creates resources, and passes
+       supported descriptors or arrays to Warp.
+
+Loading a host shared library does **not** make its symbols callable from Warp
+kernels. ``extra_build_dependencies`` describes content identity, not a linker
+input. There is currently no public external link-input API for CPU objects,
+archives, or shared-library symbols used inside kernels, or for CUDA PTX, CUBIN,
+fatbin, or LTO-IR inputs. Provide header-visible device/CPU implementations for
+registered operations. Warp's private MathDx linking path is not a supported
+external-library interface.
+
+The Neon integration uses header-visible device operations and an addon-managed
+host runtime. This does not require linking Neon's host shared library into a
+Warp-generated kernel. Other frameworks that require separately compiled kernel
+symbols need an explicit linking feature with defined input formats and ABI
+requirements; listing their files as build dependencies is insufficient.
+
+Keep each addon's build requirements together and compose them with ``merged()``.
+The order of include directories and preambles is preserved; the first matching
+include directory wins. Use distinct header paths and C++ namespaces across
+addons, and include guards for headers that may be reached more than once.
+List **every direct and transitive header** whose edits should invalidate the
+module. Warp does not scan arbitrary dependency trees. Declared dependency bytes
+also invalidate NVRTC precompiled headers, even if a file retains its path, size,
+and modification timestamp. A missing declared dependency raises ``ValueError``
+before compilation.
+
+An addon should load its host runtime and its required libraries before creating
+resources or invoking the registered operations. Use the platform loader's normal
+search-path and dependency ordering, publish an ABI compatible with the packaged
+headers, and report load failures or missing exports at the package boundary.
+Keep library and resource owners alive until asynchronous work has completed.
+Do not serialize process-local resource addresses as portable artifacts.
+
+The self-contained
+``warp/examples/interop/example_external_addon.py`` example registers a native
+configuration value and a header-defined operation for CPU and CUDA. It lists a
+transitive header dependency and composes its options with the consumer's existing
+configuration. Run it directly with ``--device cpu`` or ``--device cuda:0``.
+Optionally build its small host runtime on Linux:
+
+.. code:: bash
+
+    c++ -shared -fPIC warp/examples/interop/external_addon/runtime.cpp -o /tmp/libexample_addon.so
+    python -m warp.examples.interop.example_external_addon --host-library /tmp/libexample_addon.so
+
+The host runtime supplies configuration through a C ABI. The example keeps its
+``ctypes.CDLL`` owner alive through synchronization and reports missing files,
+loader errors, and missing exported functions separately. Without the optional
+runtime, the same header-defined operations work without an external compiler or
+shared library.
+
 Virtual CUDA Headers
 ~~~~~~~~~~~~~~~~~~~~
 

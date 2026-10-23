@@ -231,6 +231,8 @@ setuptools.setup(
             "native/nanovdb/*.h",
             "tests/assets/*",
             "examples/assets/*",
+            "examples/interop/external_addon/*.h",
+            "examples/interop/external_addon/*.cpp",
             *warp_binary_libraries,
         ]
     },
