@@ -8,22 +8,28 @@ import hashlib as _hashlib
 import re as _re
 from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass as _dataclass
+from dataclasses import field as _field
 from types import ModuleType as _ModuleType
 from typing import Literal as _Literal
 
 from warp._src import types as _types
+from warp._src.codegen import _codegen_lock
+from warp._src.codegen import synchronized as _synchronized
 from warp._src.context import Function as _Function
 from warp._src.context import add_builtin as _add_builtin
 from warp._src.context import builtin_functions as _builtin_functions
+from warp._src.context import invalidate_external_registration as _invalidate_external_registration
 from warp._src.types import _native_value_types as _native_value_types
 from warp._src.types import get_type_code as _get_type_code
+from warp._src.types import is_native_type as _is_native_type
 from warp._src.types import is_reference as _is_reference
+from warp._src.types import ref as _ref
 from warp._src.types import strip_reference as _strip_reference
 from warp._src.types import type_repr as _type_repr
 from warp._src.types import type_size_in_bytes as _type_size_in_bytes
 from warp._src.types import type_to_warp as _type_to_warp
 
-__all__ = ["add_builtin", "add_native_type"]
+__all__ = ["add_builtin", "add_method", "add_native_type"]
 
 _NATIVE_NAME_RE = _re.compile(r"^(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$")
 _native_types_by_name = {}
@@ -43,6 +49,9 @@ class _NativeTypeInfo:
     alignment: int
     field_offsets: tuple[tuple[str, int], ...]
     type_code: str
+    # Dispatch metadata is shared by equivalent adapters but is not part of
+    # schema equality or this descriptor's stable weak-dependency identity.
+    methods: dict[str, _Function] = _field(default_factory=dict, compare=False, repr=False)
 
 
 def _native_type_info_contract(info: _NativeTypeInfo) -> tuple:
@@ -87,6 +96,7 @@ def _signature_contract(input_types: _Mapping[str, type], value_type: type | Non
     return inputs, _type_contract_code(value_type)
 
 
+@_synchronized(_codegen_lock)
 def add_builtin(
     name: str,
     input_types: _Mapping[str, type] | None = None,
@@ -235,9 +245,78 @@ def add_builtin(
             overload._external_builtin_contract = external_contract
             function._has_external_builtin_contract = True
             break
+    _invalidate_external_registration(function, name=registration_key)
     return function
 
 
+@_synchronized(_codegen_lock)
+def add_method(
+    ctype: type[_ctypes.Structure],
+    name: str,
+    input_types: _Mapping[str, type] | None = None,
+    value_type: type | None = None,
+    *,
+    native_name: str,
+    mutates_self: bool = False,
+    doc: str = "",
+) -> _Function:
+    """Register explicit method syntax for a native value type in Warp kernels.
+
+    Experimental: this API may change without deprecation in future releases.
+
+    ``value.method(args)`` calls an ordinary C++ wrapper whose first parameter
+    is the native value. Warp does not inspect C++ class members. The returned
+    function can also be called with an explicit receiver as its first argument.
+    Equivalent ctypes adapters for the same native type share these methods.
+    Register methods before compiling consuming kernels.
+
+    Args:
+        ctype: A type already registered with :func:`add_native_type`.
+        name: Method name in Warp kernels. It takes precedence over same-named
+            host Python attributes but must not shadow a native field.
+        input_types: Ordered mapping for parameters after the receiver.
+            ``self`` is reserved for the receiver.
+        value_type: Warp return type, or ``None`` for C++ ``void``.
+        native_name: Exact qualified name of the C++ free-function wrapper.
+        mutates_self: Whether the wrapper receives an addressable ``T&`` and
+            may modify the receiver. Otherwise the receiver is passed by value.
+        doc: Description of the method.
+
+    Returns:
+        The registered function, including its explicit ``self`` parameter.
+    """
+    if not _is_native_type(ctype):
+        raise TypeError("ctype must be a registered native value type")
+    if not isinstance(name, str) or not name.isidentifier() or name.startswith("__"):
+        raise ValueError(f"name must be a non-special Python identifier, got {name!r}")
+    if name in dict(getattr(ctype, "_fields_", ())):
+        raise ValueError(f"Native method {name!r} would shadow a ctypes field")
+    if not isinstance(mutates_self, bool):
+        raise TypeError("mutates_self must be a bool")
+    if input_types is None:
+        input_types = {}
+    if not isinstance(input_types, _Mapping):
+        raise TypeError("input_types must be a mapping or None")
+    if "self" in input_types:
+        raise ValueError("input_types must not include the reserved receiver parameter 'self'")
+
+    receiver_type = _ref[ctype] if mutates_self else ctype
+    function = add_builtin(
+        name,
+        {"self": receiver_type, **input_types},
+        value_type,
+        native_name=native_name,
+        scope=f"_warp_native_methods.t{ctype._wp_native_type_.type_code}",
+        doc=doc,
+    )
+    info = ctype._wp_native_type_
+    if info.methods.get(name) is not function:
+        info.methods[name] = function
+        _invalidate_external_registration(info)
+    return function
+
+
+@_synchronized(_codegen_lock)
 def add_native_type(
     ctype: type[_ctypes.Structure],
     *,
@@ -393,4 +472,5 @@ def add_native_type(
     )
     _native_value_types.add(ctype)
     _native_types_by_name.setdefault(native_name, ctype)
+    _invalidate_external_registration(ctype)
     return ctype

@@ -1682,7 +1682,19 @@ def resolve_grad_call_reference_func(adj, func_node, callable_arg_values=None):
     return None
 
 
-def resolve_reference_call_func(adj, call_node, callable_arg_values=None):
+def collect_external_registration_dependency(value, dependencies):
+    """Record native classes and builtin handles before registration-sensitive classification."""
+    if dependencies is None:
+        return
+    if isinstance(value, ctypes.Structure):
+        dependencies.add(type(value))
+    elif isinstance(value, type) and issubclass(value, ctypes.Structure):
+        dependencies.add(value)
+    elif isinstance(value, warp._src.context.Function) and value.is_builtin():
+        dependencies.add(value)
+
+
+def resolve_reference_call_func(adj, call_node, callable_arg_values=None, external_dependencies=None):
     """Resolve the Warp function called by ``call_node`` during reference scans."""
 
     if callable_arg_values is None:
@@ -1693,6 +1705,8 @@ def resolve_reference_call_func(adj, call_node, callable_arg_values=None):
         attr = path[-1]
         if func is warp:
             func = warp._src.context.builtin_functions.get(attr)
+            if func is None and external_dependencies is not None:
+                external_dependencies.add(warp._src.context.get_builtin_registration_dependency(attr))
     if func is None and isinstance(call_node.func, ast.Name):
         func = callable_arg_values.get(call_node.func.id)
 
@@ -2116,6 +2130,13 @@ class _AdjointReferences(NamedTuple):
     types: dict[Any, Any]
     functions: dict[Any, Any]
     is_complete: bool
+
+
+@dataclass(frozen=True)
+class _BoundNativeMethod:
+    function: warp._src.context.Function
+    receiver: Var
+    receiver_node: ast.AST
 
 
 class Adjoint:
@@ -4289,6 +4310,11 @@ class Adjoint:
             aggregate = adj.eval(node.value)
 
         try:
+            if isinstance(aggregate, Var) and warp._src.types.is_native_type(strip_reference(aggregate.type)):
+                methods = strip_reference(aggregate.type)._wp_native_type_.methods
+                if node.attr in methods and not as_target:
+                    return _BoundNativeMethod(methods[node.attr], aggregate, node.value)
+
             if isinstance(aggregate, Var) and aggregate.constant is not None:
                 # this case may occur when the attribute is a constant, e.g.: `IntEnum.A.value`
                 if warp._src.types.is_native_type(type(aggregate.constant)):
@@ -5074,10 +5100,21 @@ class Adjoint:
             path = []
         else:
             func, path = adj.resolve_static_expression(node.func)
-        if func is None:
+        if func is None or (isinstance(node.func, ast.Attribute) and warp._src.types.is_native_type(type(func))):
             func = adj.eval(node.func)
+        bound_method = func if isinstance(func, _BoundNativeMethod) else None
+        if bound_method is not None:
+            func = bound_method.function
+            path = []
 
         if warp._src.types.is_native_type(func):
+            if isinstance(node.func, ast.Attribute):
+                owner, _ = adj.resolve_static_expression(node.func.value)
+                if owner is func:
+                    raise WarpCodegenAttributeError(
+                        f"Native type '{func.__name__}' has no static method '{node.func.attr}'; "
+                        "call a registered method on a native value or use its returned function handle"
+                    )
             return adj.emit_native_type_constructor(func, node)
 
         # wp.address_of() is a codegen-only special form; intercept it here
@@ -5191,9 +5228,10 @@ class Adjoint:
             if min_outputs is None or min_outputs <= 1:
                 adj.uses_scalar_tid = True
 
-        # Evaluate positional arguments.
-        args = []
-        arg_nodes = []
+        # Evaluate positional arguments, preserving the receiver's lvalue for
+        # mutating native methods. The receiver was evaluated exactly once.
+        args = [] if bound_method is None else [bound_method.receiver]
+        arg_nodes = [] if bound_method is None else [bound_method.receiver_node]
         for x in node.args:
             if isinstance(x, ast.Starred):
                 # Handle starred expressions by unpacking them into multiple arguments.
@@ -6057,6 +6095,14 @@ class Adjoint:
             rhs = [adj.eval(v) for v in node.value.elts]
         else:
             rhs = adj.eval(node.value)
+
+        if isinstance(rhs, _BoundNativeMethod) or (
+            isinstance(rhs, (tuple, list)) and any(isinstance(value, _BoundNativeMethod) for value in rhs)
+        ):
+            raise WarpCodegenError(
+                "Bound native methods cannot be stored as values; use the registered function handle "
+                "with an explicit receiver"
+            )
 
         # handle the case where we are assigning multiple output variables
         if isinstance(lhs, ast.Tuple):
@@ -7149,6 +7195,13 @@ class Adjoint:
 
         if expr is not None:
             for i in range(1, len(path)):
+                if isinstance(expr, (ctypes.Structure, type)):
+                    native_type = expr if isinstance(expr, type) else type(expr)
+                    if warp._src.types.is_native_type(native_type) and path[i] in native_type._wp_native_type_.methods:
+                        # Leave registered methods for native dispatch, before looking up
+                        # host attributes or invoking their descriptors. Returning the owner
+                        # also preserves the diagnostic for methods called on a native type.
+                        return expr
                 if hasattr(expr, path[i]):
                     expr = getattr(expr, path[i])
                 elif not allow_missing_attribute or i < len(path) - 1:
@@ -7638,7 +7691,7 @@ class Adjoint:
                 adj._syntax = shared.syntax
         return adj._syntax
 
-    def get_references(adj) -> _AdjointReferences:
+    def get_references(adj, external_dependencies: set | None = None) -> _AdjointReferences:
         """Collect content references and report whether external identity is complete.
 
         Missing globals/attributes and unregistered native values remain unresolved;
@@ -7650,6 +7703,10 @@ class Adjoint:
         traversal rather than walked separately because ``get_references`` already visits every
         ``Assign`` and runs for every adjoint during module hashing. The candidate is conservative;
         code generation records exact reachability before an oversized launch is rejected.
+
+        Args:
+            external_dependencies: Optional set receiving referenced builtin handles,
+                native classes, and tokens for Warp builtin names that may be registered later.
         """
 
         # ``syntax.reference_nodes`` is breadth-first, not source-ordered. Collect locals
@@ -7703,11 +7760,13 @@ class Adjoint:
             if isinstance(node, ast.Name) and node.id not in runtime_names:
                 # look up in closure/global variables
                 obj = adj.resolve_external_reference(node.id)
+                collect_external_registration_dependency(obj, external_dependencies)
                 if warp._src.types.is_value(obj):
                     constants[node.id] = obj
 
             elif isinstance(node, ast.Attribute):
                 obj, path = adj.resolve_reference_expression(node)
+                collect_external_registration_dependency(obj, external_dependencies)
                 if warp._src.types.is_value(obj):
                     constants[".".join(path)] = obj
 
@@ -7717,8 +7776,9 @@ class Adjoint:
                     if func is None and node.func.id in tid_aliases:
                         func = tid_func
                 else:
-                    func = resolve_reference_call_func(adj, node, callable_arg_values)
+                    func = resolve_reference_call_func(adj, node, callable_arg_values, external_dependencies)
 
+                collect_external_registration_dependency(func, external_dependencies)
                 if func is tid_func:
                     call_dim = assignment_call_dims.get(node)
                     if call_dim is not None:
@@ -7754,6 +7814,9 @@ class Adjoint:
                     rhs_func, path = adj.resolve_reference_expression(rhs_node)
                     if path and rhs_func is warp:
                         rhs_func = warp._src.context.builtin_functions.get(path[-1])
+                        if rhs_func is None and external_dependencies is not None:
+                            external_dependencies.add(warp._src.context.get_builtin_registration_dependency(path[-1]))
+                    collect_external_registration_dependency(rhs_func, external_dependencies)
                     if isinstance(rhs_func, warp._src.context.Function) and (
                         not rhs_func.is_builtin() or _builtin_affects_module_hash(rhs_func)
                     ):
