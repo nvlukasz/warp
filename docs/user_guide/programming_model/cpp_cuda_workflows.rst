@@ -499,9 +499,31 @@ host ABI with :class:`ctypes.Structure` and register the same class:
     wp.experimental.build.add_native_type(
         Color,
         native_name="render::Color",
-        fields={"r": wp.float32, "g": wp.float32, "b": wp.float32},
+        fields="auto",
         initializer="aggregate",
     )
+
+Two adapters may register different ctypes classes for the same C++ type. Their
+native name, layout, exposed field types, and initialization policy must agree.
+Equivalent registrations are interchangeable in Warp calls, native arrays, and
+Warp struct fields, including nested native values. Conflicting registrations
+fail immediately. Python ctypes constructors retain their own class rules; use
+the appropriate ctypes class when constructing nested values in Python.
+
+``fields="auto"`` reuses the ctypes declarations in their original order. It
+supports ``c_bool``, signed and unsigned integer types, ``c_float``, ``c_double``,
+and nested types already registered with ``add_native_type()``. Platform aliases
+such as ``c_int`` and ``c_long`` follow their ctypes widths. ``c_uint16`` is an
+unsigned integer; explicitly map it to ``wp.float16`` or ``wp.bfloat16`` only when
+the C++ field has that floating-point type.
+
+Use an explicit field mapping when the ABI needs a different supported Warp
+representation or only some fields should be visible. Inference rejects pointers,
+fixed-size arrays, and unregistered nested structures instead of guessing their
+meaning. It also rejects inherited ctypes layouts; use a flat descriptor for those
+layouts. Bit-fields are unsupported in every registration mode. Omitting ``fields``
+continues to register an opaque type. Inferred and equivalent explicit mappings
+have the same registration and compilation identity.
 
 The exact C++ definition must be made visible using the module preamble and
 include-directory options above. Warp emits compile-time checks for standard
@@ -511,7 +533,13 @@ field offset, while CUDA compilation checks each field size. Setting
 ``initializer="aggregate"`` opts into ordered field construction such as
 ``Color(r, g, b)`` inside kernels. In this mode, ``fields`` must contain every
 ctypes field in declaration order. Default and explicit copy construction are
-available independently of the initialization policy.
+available independently of the initialization policy. Native value transfers use
+copy construction, so types with const members do not need a C++ copy assignment
+operator. This applies to local copies, control-flow merges, function results,
+and writes to arrays or aggregate fields. Explicit copies have independent value
+storage; ``wp.ref`` arguments and array descriptors retain their alias semantics.
+Native fields remain nondifferentiable, while floating-point fields alongside
+them in Warp structs can carry gradients.
 
 Pass ``fields=None`` (the default) for an opaque type. Opaque values can cross
 kernel and registered built-in boundaries and can be stored in arrays, but
@@ -533,7 +561,12 @@ on an appropriate device. Pointee contents remain runtime data. Capture schema a
 bytes participate in compilation identity; mutating a ctypes object after compilation
 does not update an already compiled kernel. Create a new binding/kernel for a new
 snapshot, or pass changing values as launch arguments. Address-bearing snapshots are
-process-local and must not be reused as portable AOT artifacts or serialized graphs.
+process-local and must not be reused as portable AOT artifacts. Graph serialization
+rejects kernels containing captured byte snapshots, including snapshots nested in
+structs or used by called functions, because opaque bytes cannot be safely relocated.
+This conservative restriction also applies to byte snapshots that happen to contain
+only values. Same-process graph capture/replay and AOT compilation remain available;
+ordinary native values passed as kernel arguments are unaffected.
 
 Native value types do not automatically gain arithmetic or differentiation.
 Register operations explicitly with :func:`warp.experimental.build.add_builtin`,
@@ -553,6 +586,85 @@ Warp computes the derivative with respect to ``value``; ``color.r`` has no
 gradient. This also works with Warp arrays of ``Color`` values and native value
 fields inside Warp structs. Ordinary floating-point fields in those Warp structs remain
 differentiable.
+
+Constructing Framework Objects from Descriptors
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A framework object with a custom binary constructor, nontrivial destructor, or
+other unsupported layout should stay in C++. Register a small, trivially copyable
+transport descriptor and construct the framework object inside an ordinary native
+wrapper. The native factory can perform the framework-specific initialization;
+Warp only needs to understand the descriptor and the wrapper's result.
+
+For example, ``external_framework.h`` can define:
+
+.. code:: cpp
+
+    namespace external_framework {
+    struct FieldDescriptor { const float* data; float bias; };
+
+    class Field {
+        const float* data_;
+        float bias_;
+    public:
+        CUDA_CALLABLE explicit Field(FieldDescriptor d) : data_(d.data), bias_(d.bias) {}
+        CUDA_CALLABLE ~Field() {}  // A nontrivial object, used only inside C++.
+        CUDA_CALLABLE float read(int i) const { return data_[i] + bias_; }
+    };
+
+    CUDA_CALLABLE inline Field make_field(FieldDescriptor d) { return Field(d); }
+    CUDA_CALLABLE inline float read_field(FieldDescriptor d, int i) {
+        auto field = make_field(d);
+        return field.read(i);
+    }
+    }
+
+The Python adapter registers the descriptor and wrapper. It exposes only ``bias``;
+the pointer remains opaque. The ``Field`` class needs no Warp registration:
+
+.. code:: python
+
+    class FieldDescriptor(ctypes.Structure):
+        _fields_ = [("data", ctypes.c_void_p), ("bias", ctypes.c_float)]
+
+    wp.build_experimental.add_native_type(
+        FieldDescriptor,
+        native_name="external_framework::FieldDescriptor",
+        fields={"bias": wp.float32},
+        initializer="bytes",
+    )
+    read_field = wp.build_experimental.add_builtin(
+        "read_field",
+        {"descriptor": FieldDescriptor, "index": wp.int32},
+        wp.float32,
+        native_name="external_framework::read_field",
+        scope=__name__,
+    )
+
+The user can capture a descriptor, make a mutable local copy, and call the wrapper:
+
+.. code:: python
+
+    data = wp.array([2.0, 5.0], dtype=wp.float32, device=device)
+    descriptor = FieldDescriptor(data.ptr, 1.0)
+
+    @wp.kernel(enable_backward=False)
+    def sample(out: wp.array[wp.float32]):
+        i = wp.tid()
+        local = FieldDescriptor(descriptor)
+        local.bias += 2.0
+        out[i] = read_field(local, i)
+
+    # Make external_framework.h visible using the module build options above.
+    out = wp.empty(2, dtype=wp.float32, device=device)
+    wp.launch(sample, dim=2, outputs=[out], device=device)
+    # out.numpy() is [5.0, 8.0]; descriptor.bias is still 1.0.
+
+Keep ``data`` alive until the launch completes. Each local descriptor has its own
+``bias`` value but still refers to the same allocation. The native object is
+constructed and destroyed within the wrapper invocation; this pattern does not
+transport or persist that object's internal state between calls. The wrapper has
+no derivative in this example, so the kernel explicitly disables backward code.
 
 External Function Signatures
 ----------------------------
@@ -833,7 +945,7 @@ kernels. For example, ``my_addon.py`` can contain:
     wp.experimental.build.add_native_type(
         Color,
         native_name="my_addon::Color",
-        fields={"r": wp.float32, "g": wp.float32, "b": wp.float32},
+        fields="auto",
         initializer="aggregate",
     )
     scale_color = wp.experimental.build.add_builtin(

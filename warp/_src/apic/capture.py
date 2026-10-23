@@ -620,4 +620,5 @@ class APICapture:
                 "forward_smem_bytes": hooks.forward_smem_bytes,
                 "backward_smem_bytes": hooks.backward_smem_bytes,
                 "block_dim": module_exec.block_dim,
+                "has_native_byte_snapshots": module_exec.meta.get(name + "_has_native_byte_snapshots"),
             }

@@ -1504,13 +1504,13 @@ adj_array_store(const array_t<T>& buf, int i, T value, const array_t<T>& adj_buf
         // Skip zeroing for external gradient buffers passed via adj_inputs,
         // since the caller owns them and may need to preserve accumulated gradients.
         if (buf.grad && adj_buf.data == buf.grad && !(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            g = T {};
+            assign(g, T {});
     } else if (buf.grad) {
         // No explicit adjoint passed (adj_buf is null), fall back to buf.grad.
         T& g = index_grad(buf, i);
         adj_value += g;
         if (!(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            g = T {};
+            assign(g, T {});
     }
 
     FP_VERIFY_ADJ_1(value, adj_value)
@@ -1527,12 +1527,12 @@ inline CUDA_CALLABLE void adj_array_store_slot(
         AdjSlot& slot = access(index(adj_buf, indices...));
         adj_value += slot;
         if (buf.grad && adj_buf.data == buf.grad && !(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            slot = AdjSlot {};
+            assign(slot, AdjSlot {});
     } else if (buf.grad) {
         AdjSlot& slot = access(index_grad(buf, indices...));
         adj_value += slot;
         if (!(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            slot = AdjSlot {};
+            assign(slot, AdjSlot {});
     }
 
     FP_VERIFY_ADJ_SLOT(adj_value)
@@ -1599,12 +1599,12 @@ inline CUDA_CALLABLE void adj_array_store(
         T& g = index(adj_buf, i, j);
         adj_value += g;
         if (buf.grad && adj_buf.data == buf.grad && !(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            g = T {};
+            assign(g, T {});
     } else if (buf.grad) {
         T& g = index_grad(buf, i, j);
         adj_value += g;
         if (!(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            g = T {};
+            assign(g, T {});
     }
 
     FP_VERIFY_ADJ_2(value, adj_value)
@@ -1627,12 +1627,12 @@ inline CUDA_CALLABLE void adj_array_store(
         T& g = index(adj_buf, i, j, k);
         adj_value += g;
         if (buf.grad && adj_buf.data == buf.grad && !(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            g = T {};
+            assign(g, T {});
     } else if (buf.grad) {
         T& g = index_grad(buf, i, j, k);
         adj_value += g;
         if (!(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            g = T {};
+            assign(g, T {});
     }
 
     FP_VERIFY_ADJ_3(value, adj_value)
@@ -1657,12 +1657,12 @@ inline CUDA_CALLABLE void adj_array_store(
         T& g = index(adj_buf, i, j, k, l);
         adj_value += g;
         if (buf.grad && adj_buf.data == buf.grad && !(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            g = T {};
+            assign(g, T {});
     } else if (buf.grad) {
         T& g = index_grad(buf, i, j, k, l);
         adj_value += g;
         if (!(buf.flags & ARRAY_FLAG_RETAIN_GRAD))
-            g = T {};
+            assign(g, T {});
     }
 
     FP_VERIFY_ADJ_4(value, adj_value)

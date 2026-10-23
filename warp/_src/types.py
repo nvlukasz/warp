@@ -3242,6 +3242,17 @@ def is_native_type(t: Any) -> builtins.bool:
     return isinstance(t, type) and t in _native_value_types
 
 
+def native_value_to_ctype(value: Any, dtype: type):
+    """View an equivalent registered native value through the requested ctypes class.
+
+    The buffer view retains the original value and its ctypes ownership graph.
+    Only registration-validated schemas may be reinterpreted this way.
+    """
+    if not is_native_type(dtype) or not types_equal(type(value), dtype):
+        raise TypeError(f"Expected native type {dtype.__name__}, got {type(value).__name__}")
+    return value if type(value) is dtype else dtype.from_buffer(value)
+
+
 def type_is_value(t: Any) -> builtins.bool:
     """Return ``True`` if the type is a value type (scalar, vector, matrix, quaternion, or transformation)."""
     return t in value_types or type_is_composite(t)
@@ -3386,6 +3397,11 @@ def scalars_equal_generic(a, b, match_generic=True):
             return True
         if a is Float and b is Float:
             return True
+
+    # Registration validates the complete schema before sharing native metadata.
+    # Python adapter classes may differ while representing the same C++ type.
+    if is_native_type(a) and is_native_type(b):
+        return a._wp_native_type_ is b._wp_native_type_
 
     # Preserve legacy uint64 object IDs while handle identifies resource references.
     if (a is handle and b is uint64) or (a is uint64 and b is handle):
@@ -4102,7 +4118,7 @@ class array(Array[DType, NDim]):
                 arr = data
             elif isinstance(data, (list, tuple)):
                 try:
-                    ctype_arr = (dtype * len(data))(*data)
+                    ctype_arr = (dtype * len(data))(*(native_value_to_ctype(value, dtype) for value in data))
                     arr = np.frombuffer(ctype_arr, dtype=npdtype)
                 except Exception as e:
                     raise RuntimeError(
@@ -4951,15 +4967,10 @@ class array(Array[DType, NDim]):
                         f"Invalid initializer value for struct {self.dtype.cls.__name__}, expected struct instance or 0"
                     )
             elif is_native_type(self.dtype):
-                if isinstance(value, self.dtype):
-                    cvalue = value
-                elif value == 0:
+                if not is_native_type(type(value)) and value == 0:
                     cvalue = self.dtype()
                 else:
-                    raise ValueError(
-                        f"Invalid initializer value for native type {self.dtype.__name__}, "
-                        f"expected {self.dtype.__name__} instance or 0"
-                    )
+                    cvalue = native_value_to_ctype(value, self.dtype)
             elif issubclass(self.dtype, ctypes.Array):
                 # vector/matrix
                 cvalue = self.dtype(value)
