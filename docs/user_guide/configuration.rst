@@ -258,10 +258,13 @@ Kernel-level settings can be passed as arguments to the :func:`@wp.kernel <warp.
      - String
      - ``None``
      - Selects the experimental entry-point ABI. ``"warp"`` uses the regular
-       launch-compatible CPU and CUDA ABI. ``"external_constant_params"`` is
-       CUDA-only and binds one struct argument from constant memory symbol
-       ``params``; it requires ``enable_backward=False`` and cannot be launched
-       with :func:`warp.launch`.
+       launch-compatible CPU and CUDA ABI. ``"external"`` emits only the
+       declared CUDA arguments, without implicit launch bounds or thread
+       indexing. ``"external_constant_params"`` binds one struct argument from
+       constant memory symbol ``params``. Both external modes are CUDA-only,
+       require ``enable_backward=False``, and cannot be launched with
+       :func:`warp.launch`; they also reject :func:`warp.tid`, shared-memory
+       tiles, and deterministic lowering.
 
 .. code-block:: python
 
