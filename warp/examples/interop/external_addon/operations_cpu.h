@@ -7,6 +7,6 @@
 
 namespace example_addon {
 
-CUDA_CALLABLE inline float transform(Config config, float value) { return config.scale * value + config.offset; }
+inline float transform(Config config, float value) { return config.scale * value + config.offset; }
 
 }  // namespace example_addon

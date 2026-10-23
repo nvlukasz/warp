@@ -434,6 +434,21 @@ cppcheck:
 # compute code coverage, others focus on compatibility and performance (ASV).
 # ==============================================================================
 
+linux-x86_64 cpu external test:
+  stage: test
+  image: $UV_TRIXIE_SLIM_IMAGE
+  needs: []
+  variables:
+    IPP_RUNNER_EXECUTION_DURATION: "1800"
+  extends:
+    - .ipp_lnx_x86_64_cpu_medium
+    - .basic_test_changes_rules
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends build-essential git curl ca-certificates
+    - uv python install
+  script:
+    - uv run tools/ci/test_cpu_external_addon.py
+
 .test_common_with_coverage:
   stage: test
   extends:
