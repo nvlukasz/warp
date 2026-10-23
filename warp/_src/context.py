@@ -3462,9 +3462,13 @@ class ModuleHasher:
             # Read the stored bytes, which bfloat16 composite values don't export as a buffer.
             return ctypes.string_at(ctypes.addressof(value), ctypes.sizeof(value))
         elif warp._src.types.is_struct(value):
-            return bytes(value._ctype)
+            # The struct hash includes its outer identity and nested field schemas,
+            # which can change generic dispatch even when the value bytes agree.
+            return value._cls.hash + bytes(value._ctype)
         elif warp._src.types.is_native_type(type(value)):
-            return bytes(value)
+            # Equal representations can select different native overloads.
+            # Include the schema just as for native argument and array types.
+            return warp._src.types.get_type_code(type(value)).encode("utf-8") + bytes(value)
         else:
             raise TypeError(f"Invalid constant type: {type(value)}")
 
