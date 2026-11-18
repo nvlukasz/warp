@@ -10,9 +10,10 @@ from typing import Any
 import numpy as np
 
 import warp as wp
+import warp.experimental.build
 from warp.tests.unittest_utils import add_function_test, get_cuda_test_devices
 
-wp.build_experimental.add_builtin(
+wp.experimental.build.add_builtin(
     "_external_entry_scale", {"address": wp.uint64, "factor": wp.int32}, native_name="external_entry::scale"
 )
 
@@ -23,8 +24,8 @@ class NativeArguments(ctypes.Structure):
     _fields_ = [("data", ctypes.c_void_p), ("factor", ctypes.c_int32), ("bias", ctypes.c_int32)]
 
 
-wp.build_experimental.add_native_type(NativeArguments, native_name="external_entry::Arguments")
-wp.build_experimental.add_builtin(
+wp.experimental.build.add_native_type(NativeArguments, native_name="external_entry::Arguments")
+wp.experimental.build.add_builtin(
     "_external_entry_native_scale", {"arguments": NativeArguments}, native_name="external_entry::native_scale"
 )
 

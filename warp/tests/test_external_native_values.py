@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 import warp as wp
+import warp.experimental.build
 from warp.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -19,8 +20,8 @@ class Descriptor(ctypes.Structure):
     _fields_ = [("data", ctypes.c_void_p), ("bias", ctypes.c_int32)]
 
 
-wp.build_experimental.add_native_type(Descriptor, native_name="native_snapshot::Descriptor", initializer="bytes")
-wp.build_experimental.add_builtin(
+wp.experimental.build.add_native_type(Descriptor, native_name="native_snapshot::Descriptor", initializer="bytes")
+wp.experimental.build.add_builtin(
     "_snapshot_read", {"descriptor": Descriptor}, wp.int32, native_name="native_snapshot::read"
 )
 
@@ -92,13 +93,13 @@ class FieldDescriptor(ctypes.Structure):
     _fields_ = [("data", ctypes.c_void_p), ("bias", ctypes.c_float)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     FieldDescriptor,
     native_name="external_framework::FieldDescriptor",
     fields={"bias": wp.float32},
     initializer="bytes",
 )
-read_field = wp.build_experimental.add_builtin(
+read_field = wp.experimental.build.add_builtin(
     "read_field",
     {"descriptor": FieldDescriptor, "index": wp.int32},
     wp.float32,
@@ -163,8 +164,8 @@ class PlainValue(ctypes.Structure):
     _fields_ = [("value", ctypes.c_int32)]
 
 
-wp.build_experimental.add_native_type(PlainValue, native_name="native_snapshot::PlainValue", initializer="bytes")
-wp.build_experimental.add_builtin(
+wp.experimental.build.add_native_type(PlainValue, native_name="native_snapshot::PlainValue", initializer="bytes")
+wp.experimental.build.add_builtin(
     "_snapshot_plain_read", {"value": PlainValue}, wp.int32, native_name="native_snapshot::plain_read"
 )
 
@@ -175,7 +176,7 @@ class SnapshotContainer(ctypes.Structure):
     _fields_ = [("descriptor", Descriptor)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     SnapshotContainer,
     native_name="native_snapshot::SnapshotContainer",
     fields={"descriptor": Descriptor},
@@ -293,14 +294,14 @@ class ReadOnlyValue(ctypes.Structure):
     _fields_ = [("value", ctypes.c_int32), ("bias", ctypes.c_int32)]
 
 
-wp.build_experimental.add_native_type(ReadOnlyValue, native_name="native_snapshot::ReadOnlyValue", initializer="bytes")
-read_readonly_value = wp.build_experimental.add_builtin(
+wp.experimental.build.add_native_type(ReadOnlyValue, native_name="native_snapshot::ReadOnlyValue", initializer="bytes")
+read_readonly_value = wp.experimental.build.add_builtin(
     "_snapshot_readonly_read", {"value": ReadOnlyValue}, wp.int32, native_name="native_snapshot::readonly_read"
 )
-bump_readonly_value = wp.build_experimental.add_builtin(
+bump_readonly_value = wp.experimental.build.add_builtin(
     "_snapshot_readonly_bump", {"value": wp.ref[ReadOnlyValue]}, None, native_name="native_snapshot::readonly_bump"
 )
-advance_readonly_value = wp.build_experimental.add_builtin(
+advance_readonly_value = wp.experimental.build.add_builtin(
     "_snapshot_readonly_advance",
     {"value": ReadOnlyValue},
     ReadOnlyValue,
@@ -330,13 +331,13 @@ class ReadOnlyBox(ctypes.Structure):
     _fields_ = [("payload", ReadOnlyValue), ("tag", ctypes.c_int32)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     ReadOnlyBox,
     native_name="native_snapshot::ReadOnlyBox",
     fields={"payload": ReadOnlyValue, "tag": wp.int32},
     initializer="aggregate",
 )
-make_readonly_value = wp.build_experimental.add_builtin(
+make_readonly_value = wp.experimental.build.add_builtin(
     "_snapshot_readonly_make",
     {"value": wp.int32, "calls": wp.ref[wp.int32]},
     ReadOnlyValue,
@@ -770,14 +771,14 @@ def test_captured_native_scalar_fields(test, device):
     class Scalars(ctypes.Structure):
         _fields_ = [("number", ctypes.c_double), ("index", ctypes.c_int64), ("handle", ctypes.c_uint64)]
 
-    wp.build_experimental.add_native_type(
+    wp.experimental.build.add_native_type(
         Scalars,
         native_name="native_capture::Scalars",
         fields={"number": wp.float64, "index": wp.int64, "handle": wp.handle},
         initializer="aggregate",
     )
     for dtype in (wp.float32, wp.float64, wp.int32, wp.int64, wp.uint64):
-        kind = wp.build_experimental.add_builtin(
+        kind = wp.experimental.build.add_builtin(
             "captured_scalar_kind", {"value": dtype}, int, native_name="native_capture::kind", scope=__name__
         )
     captured = Scalars(1.0000000000001, (1 << 40) + 3, (1 << 63) + 7)
@@ -856,14 +857,14 @@ def test_equivalent_native_adapters(test, device):
         (FirstOuter, "equivalent_adapters::Outer"),
         (SecondOuter, "equivalent_adapters::Outer"),
     ):
-        wp.build_experimental.add_native_type(dtype, native_name=native_name, fields="auto", initializer="aggregate")
+        wp.experimental.build.add_native_type(dtype, native_name=native_name, fields="auto", initializer="aggregate")
 
-    read = wp.build_experimental.add_builtin(
+    read = wp.experimental.build.add_builtin(
         "read", {"value": First}, int, native_name="equivalent_adapters::read", scope=__name__
     )
     test.assertIs(
         read,
-        wp.build_experimental.add_builtin(
+        wp.experimental.build.add_builtin(
             "read", {"value": Second}, int, native_name="equivalent_adapters::read", scope=__name__
         ),
     )
@@ -924,7 +925,7 @@ class TestExternalNativeValues(unittest.TestCase):
             def __eq__(self, other):
                 return self.code == other
 
-        wp.build_experimental.add_native_type(Value, native_name="equivalent_adapters::NumericValue", fields="auto")
+        wp.experimental.build.add_native_type(Value, native_name="equivalent_adapters::NumericValue", fields="auto")
         values = wp.empty(1, dtype=Value, device="cpu")
         values.fill_(Value(0, 17))
         self.assertEqual(values.list()[0].payload, 17)
@@ -944,7 +945,7 @@ class TestExternalNativeValues(unittest.TestCase):
             _fields_ = [("data", ctypes.POINTER(ctypes.c_int32))]
 
         for dtype, name in ((First, "Pointer"), (Second, "Pointer"), (Unrelated, "Unrelated")):
-            wp.build_experimental.add_native_type(dtype, native_name=f"equivalent_adapters::{name}")
+            wp.experimental.build.add_native_type(dtype, native_name=f"equivalent_adapters::{name}")
 
         @wp.struct
         class Holder:

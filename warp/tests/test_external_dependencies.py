@@ -13,6 +13,7 @@ from unittest import mock
 import numpy as np
 
 import warp as wp
+import warp.experimental.build
 from warp.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -105,8 +106,9 @@ def test_dependency_update_in_new_process(test, device):
                 import sys
                 from pathlib import Path
                 import warp as wp
+                import warp.experimental.build
 
-                value = wp.build_experimental.add_builtin(
+                value = wp.experimental.build.add_builtin(
                     "_test_dependency_process_value", {}, wp.int32, native_name="addon_value"
                 )
 

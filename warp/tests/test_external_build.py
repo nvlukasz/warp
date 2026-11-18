@@ -1396,8 +1396,9 @@ class TestExternalBuild(unittest.TestCase):
         from warp._src import external_build  # noqa: PLC0415
 
         self.assertIs(warp.experimental.build.add_builtin, external_build.add_builtin)
+        self.assertIs(warp.experimental.build.add_method, external_build.add_method)
         self.assertIs(warp.experimental.build.add_native_type, external_build.add_native_type)
-        self.assertEqual(warp.experimental.build.__all__, ["add_builtin", "add_native_type"])
+        self.assertEqual(warp.experimental.build.__all__, ["add_builtin", "add_method", "add_native_type"])
 
     def test_deprecated_build_experimental_attribute(self):
         saved_verbose = wp.config.verbose_warnings
@@ -2150,12 +2151,12 @@ class TestExternalBuild(unittest.TestCase):
         class InferredValue(ctypes.Structure):
             _fields_ = [(name, ctype) for name, ctype, _ in storage]
 
-        wp.build_experimental.add_native_type(
+        wp.experimental.build.add_native_type(
             InferredValue, native_name="warp_test::InferredValue", fields="auto", initializer="aggregate"
         )
         # Explicit and inferred schemas have identical registration and cache identity.
         self.assertIs(
-            wp.build_experimental.add_native_type(
+            wp.experimental.build.add_native_type(
                 InferredValue,
                 native_name="warp_test::InferredValue",
                 fields={name: dtype for name, _, dtype in storage},
@@ -2184,7 +2185,7 @@ class TestExternalBuild(unittest.TestCase):
                     _fields_ = [("value", storage)]
 
                 with self.assertRaisesRegex(TypeError, "Cannot infer Warp type.*'value'.*explicit fields"):
-                    wp.build_experimental.add_native_type(
+                    wp.experimental.build.add_native_type(
                         Unsupported, native_name="warp_test::UnsupportedInference", fields="auto"
                     )
                 self.assertFalse(hasattr(Unsupported, "_wp_native_type_"))
@@ -2197,10 +2198,10 @@ class TestExternalBuild(unittest.TestCase):
 
         for ctype, message in ((BitField, "Bit-field"), (Inherited, "inherited ctypes fields")):
             with self.subTest(ctype=ctype), self.assertRaisesRegex(TypeError, message):
-                wp.build_experimental.add_native_type(ctype, native_name="warp_test::InvalidInference", fields="auto")
+                wp.experimental.build.add_native_type(ctype, native_name="warp_test::InvalidInference", fields="auto")
 
         with self.assertRaisesRegex(TypeError, "fields must be a mapping, 'auto', or None"):
-            wp.build_experimental.add_native_type(Unregistered, native_name="warp_test::InvalidInference", fields="all")
+            wp.experimental.build.add_native_type(Unregistered, native_name="warp_test::InvalidInference", fields="all")
 
     def test_padded_native_type_numpy_roundtrip(self):
         """Verify padded native arrays round-trip through Warp's NumPy output."""

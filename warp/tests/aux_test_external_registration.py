@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 import warp as wp
+import warp.experimental.build
 
 wp.init()
 _DEVICE = wp.get_device(sys.argv[2])
@@ -39,16 +40,16 @@ class CapturedValue(ctypes.Structure):
 _CAPTURED = CapturedValue(19)
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     Counter, native_name="registration::Counter", fields={"value": int}, initializer="aggregate"
 )
-read_amount = wp.build_experimental.add_method(
+read_amount = wp.experimental.build.add_method(
     Counter, "read_amount", {"amount": int}, int, native_name="registration::read_amount"
 )
-scoped = wp.build_experimental.add_builtin(
+scoped = wp.experimental.build.add_builtin(
     "read", {"amount": int}, int, native_name="registration::scalar", scope=__name__
 )
-make_counter = wp.build_experimental.add_builtin(
+make_counter = wp.experimental.build.add_builtin(
     "make", {"value": int}, Counter, native_name="registration::make", scope=__name__
 )
 _PREAMBLE = """
@@ -85,23 +86,23 @@ _OPTIONS = {
 def register():
     """Publish a first method and overloads through both public registration APIs."""
     suffix = "_alt" if _IMPLEMENTATION == "read_alt" else ""
-    wp.build_experimental.add_native_type(CapturedValue, native_name="registration::CapturedValue", initializer="bytes")
-    wp.build_experimental.add_method(
+    wp.experimental.build.add_native_type(CapturedValue, native_name="registration::CapturedValue", initializer="bytes")
+    wp.experimental.build.add_method(
         CapturedValue, "read", value_type=int, native_name=f"registration::captured_read{suffix}"
     )
     native_type = "LateValueAlt" if suffix else "LateValue"
-    wp.build_experimental.add_native_type(
+    wp.experimental.build.add_native_type(
         LateValue, native_name=f"registration::{native_type}", fields={"value": int}, initializer="aggregate"
     )
-    wp.build_experimental.add_method(Counter, "read", value_type=int, native_name=f"registration::{_IMPLEMENTATION}")
-    wp.build_experimental.add_method(
+    wp.experimental.build.add_method(Counter, "read", value_type=int, native_name=f"registration::{_IMPLEMENTATION}")
+    wp.experimental.build.add_method(
         Counter, "read_amount", {"amount": float}, int, native_name=f"registration::read_float{suffix}"
     )
-    wp.build_experimental.add_builtin(
+    wp.experimental.build.add_builtin(
         "read", {"amount": float}, int, native_name=f"registration::scalar_float{suffix}", scope=__name__
     )
-    wp.build_experimental.add_builtin("sin", {"value": int}, int, native_name=f"registration::sine{suffix}")
-    wp.build_experimental.add_builtin(
+    wp.experimental.build.add_builtin("sin", {"value": int}, int, native_name=f"registration::sine{suffix}")
+    wp.experimental.build.add_builtin(
         "_registration_first", {"value": int}, int, native_name=f"registration::sine{suffix}"
     )
 
@@ -235,24 +236,24 @@ def main():
     hashers = {kernel: kernel.module.hashers.copy() for kernel in _KERNELS}
     executables = {kernel: kernel.module.execs.copy() for kernel in _KERNELS}
     register()
-    wp.build_experimental.add_native_type(
+    wp.experimental.build.add_native_type(
         Counter, native_name="registration::Counter", fields={"value": int}, initializer="aggregate"
     )
-    wp.build_experimental.add_builtin(
+    wp.experimental.build.add_builtin(
         "unrelated", {"amount": int}, int, native_name="registration::scalar", scope=__name__
     )
     for registration, args, kwargs in (
         (
-            wp.build_experimental.add_method,
+            wp.experimental.build.add_method,
             (Counter, "read"),
             {"value_type": int, "native_name": "registration::conflicting"},
         ),
         (
-            wp.build_experimental.add_builtin,
+            wp.experimental.build.add_builtin,
             ("sin", {"value": int}, int),
             {"native_name": "registration::conflicting"},
         ),
-        (wp.build_experimental.add_native_type, (Counter,), {"native_name": "registration::Conflicting"}),
+        (wp.experimental.build.add_native_type, (Counter,), {"native_name": "registration::Conflicting"}),
     ):
         try:
             registration(*args, **kwargs)

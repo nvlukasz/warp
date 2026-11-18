@@ -9,6 +9,7 @@ import sys
 from typing import Any
 
 import warp as wp
+import warp.experimental.build
 
 
 class Counter(ctypes.Structure):
@@ -23,10 +24,10 @@ class Container(ctypes.Structure):
     _fields_ = [("counter", Counter)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     Counter, native_name="warp_static_methods::Counter", fields={"value": wp.int32}, initializer="aggregate"
 )
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     Container, native_name="warp_static_methods::Container", fields={"counter": Counter}, initializer="aggregate"
 )
 
@@ -43,16 +44,16 @@ class EquivalentContainer(ctypes.Structure):
     _fields_ = [("counter", EquivalentCounter)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     EquivalentCounter, native_name="warp_static_methods::Counter", fields="auto", initializer="aggregate"
 )
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     EquivalentContainer, native_name="warp_static_methods::Container", fields="auto", initializer="aggregate"
 )
-wp.build_experimental.add_method(
+wp.experimental.build.add_method(
     EquivalentCounter, "read", value_type=int, native_name=f"warp_static_methods::{sys.argv[1]}"
 )
-make_counter = wp.build_experimental.add_builtin(
+make_counter = wp.experimental.build.add_builtin(
     "make", {"value": int}, Counter, native_name="warp_static_methods::make", scope=__name__
 )
 

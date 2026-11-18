@@ -13,6 +13,7 @@ import unittest
 import numpy as np
 
 import warp as wp
+import warp.experimental.build
 from warp.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -42,22 +43,22 @@ class Container(ctypes.Structure):
     _fields_ = [("counter", Counter)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     Counter, native_name="warp_methods::Counter", fields={"value": wp.int32}, initializer="aggregate"
 )
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     Container, native_name="warp_methods::Container", fields={"counter": Counter}, initializer="aggregate"
 )
-read_counter = wp.build_experimental.add_method(Counter, "read", value_type=int, native_name="warp_methods::read")
-wp.build_experimental.add_method(Counter, "read_property", value_type=int, native_name="warp_methods::read")
-wp.build_experimental.add_method(Counter, "read_static", value_type=int, native_name="warp_methods::read")
-add_counter = wp.build_experimental.add_method(
+read_counter = wp.experimental.build.add_method(Counter, "read", value_type=int, native_name="warp_methods::read")
+wp.experimental.build.add_method(Counter, "read_property", value_type=int, native_name="warp_methods::read")
+wp.experimental.build.add_method(Counter, "read_static", value_type=int, native_name="warp_methods::read")
+add_counter = wp.experimental.build.add_method(
     Counter, "add", {"amount": int}, native_name="warp_methods::add", mutates_self=True
 )
-wp.build_experimental.add_method(
+wp.experimental.build.add_method(
     Counter, "add", {"amount": float}, native_name="warp_methods::add_float", mutates_self=True
 )
-make_counter = wp.build_experimental.add_builtin(
+make_counter = wp.experimental.build.add_builtin(
     "make", {"value": int}, Counter, native_name="warp_methods::make", scope=__name__
 )
 
@@ -101,21 +102,21 @@ def test_equivalent_adapter_methods(test, device):
     class OtherCounter(ctypes.Structure):
         _fields_ = [("value", ctypes.c_int32)]
 
-    wp.build_experimental.add_native_type(
+    wp.experimental.build.add_native_type(
         OtherCounter, native_name="warp_methods::Counter", fields="auto", initializer="aggregate"
     )
     test.assertIs(
-        wp.build_experimental.add_method(OtherCounter, "read", value_type=int, native_name="warp_methods::read"),
+        wp.experimental.build.add_method(OtherCounter, "read", value_type=int, native_name="warp_methods::read"),
         read_counter,
     )
     test.assertIs(
-        wp.build_experimental.add_method(
+        wp.experimental.build.add_method(
             OtherCounter, "add", {"amount": int}, native_name="warp_methods::add", mutates_self=True
         ),
         add_counter,
     )
 
-    make_other = wp.build_experimental.add_builtin(
+    make_other = wp.experimental.build.add_builtin(
         "make", {"value": int}, OtherCounter, native_name="warp_methods::make", scope=__name__
     )
     test.assertIs(make_other, make_counter)
@@ -134,7 +135,7 @@ def test_equivalent_adapter_methods(test, device):
     # adapter. The canonical factory's result and existing consumers must see it.
     wp.set_module_options({"extra_build_options": _OPTIONS}, module=sample.module)
     sample.module.get_module_hash()
-    wp.build_experimental.add_method(OtherCounter, "read_equivalent", value_type=int, native_name="warp_methods::read")
+    wp.experimental.build.add_method(OtherCounter, "read_equivalent", value_type=int, native_name="warp_methods::read")
     counters = wp.array([Counter(2)], dtype=Counter, device=device)
     output = wp.empty(4, dtype=int, device=device)
     wp.launch(sample, dim=1, inputs=[counters], outputs=[output], device=device)
@@ -209,7 +210,7 @@ class TestExternalMethods(unittest.TestCase):
 
     def test_registration_contract(self):
         """Allow identical registrations and reject conflicting method contracts."""
-        duplicate = wp.build_experimental.add_method(Counter, "read", value_type=int, native_name="warp_methods::read")
+        duplicate = wp.experimental.build.add_method(Counter, "read", value_type=int, native_name="warp_methods::read")
         self.assertIs(duplicate, read_counter)
         self.assertEqual(len(duplicate.overloads), 1)
         for kwargs in (
@@ -217,19 +218,19 @@ class TestExternalMethods(unittest.TestCase):
             {"native_name": "warp_methods::read", "mutates_self": True},
         ):
             with self.assertRaisesRegex(RuntimeError, "conflicting external builtin"):
-                wp.build_experimental.add_method(Counter, "read", value_type=int, **kwargs)
+                wp.experimental.build.add_method(Counter, "read", value_type=int, **kwargs)
         self.assertIs(Counter._wp_native_type_.methods["read"], read_counter)
 
     def test_registration_validation(self):
         """Reject invalid owners, field collisions, receiver names, and mutability flags."""
         with self.assertRaisesRegex(TypeError, "registered native value"):
-            wp.build_experimental.add_method(ctypes.Structure, "read", native_name="external::read")
+            wp.experimental.build.add_method(ctypes.Structure, "read", native_name="external::read")
         with self.assertRaisesRegex(ValueError, "shadow a ctypes field"):
-            wp.build_experimental.add_method(Counter, "value", native_name="external::read")
+            wp.experimental.build.add_method(Counter, "value", native_name="external::read")
         with self.assertRaisesRegex(ValueError, "reserved receiver"):
-            wp.build_experimental.add_method(Counter, "write", {"self": int}, native_name="external::write")
+            wp.experimental.build.add_method(Counter, "write", {"self": int}, native_name="external::write")
         with self.assertRaisesRegex(TypeError, "mutates_self must be a bool"):
-            wp.build_experimental.add_method(Counter, "write", native_name="external::write", mutates_self="yes")
+            wp.experimental.build.add_method(Counter, "write", native_name="external::write", mutates_self="yes")
 
     def test_mutating_temporary_is_rejected(self):
         """Reject mutation of a temporary native receiver."""
