@@ -627,24 +627,24 @@ the pointer remains opaque. The ``Field`` class needs no Warp registration:
     class FieldDescriptor(ctypes.Structure):
         _fields_ = [("data", ctypes.c_void_p), ("bias", ctypes.c_float)]
 
-    wp.build_experimental.add_native_type(
+    wp.experimental.build.add_native_type(
         FieldDescriptor,
         native_name="external_framework::FieldDescriptor",
         fields={"bias": wp.float32},
         initializer="bytes",
     )
-    read_field = wp.build_experimental.add_builtin(
+    read_field = wp.experimental.build.add_builtin(
         "read_field",
         {"descriptor": FieldDescriptor, "index": wp.int32},
         wp.float32,
         native_name="external_framework::read_field",
-        scope=__name__,
     )
 
 The user can capture a descriptor, make a mutable local copy, and call the wrapper:
 
 .. code:: python
 
+    device = wp.get_device()
     data = wp.array([2.0, 5.0], dtype=wp.float32, device=device)
     descriptor = FieldDescriptor(data.ptr, 1.0)
 

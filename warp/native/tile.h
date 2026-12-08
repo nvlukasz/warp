@@ -843,7 +843,7 @@ template <typename T, typename Shape_, bool BoundsCheck = true, bool Aligned = f
     {
         int64_t i;
         if (index(coord, i))
-            data.data[i] = x;
+            wp::assign(data.data[i], x);
     }
 
     inline CUDA_CALLABLE T atomic_add(const Coord& coord, const T& value) const
@@ -1143,7 +1143,7 @@ template <typename T, typename L> struct tile_register_t {
 
     template <typename Global> inline CUDA_CALLABLE void copy_from_global(const Global& src)
     {
-        apply([&](int reg, auto c) { data[reg] = src.load(c); });
+        apply([&](int reg, auto c) { wp::assign(data[reg], src.load(c)); });
     }
 
     // add a register tile to a global array
@@ -2207,11 +2207,14 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
                     bool element_valid = valid;
                     if constexpr (Global::bounds_check)
                         element_valid = element_valid && src.offset[last] + col < src.data.shape[last];
-                    data(c) = element_valid ? *reinterpret_cast<const T*>(
-                                                  reinterpret_cast<const char*>(src.data.data) + base
-                                                  + int64_t(col) * src.data.strides[last]
-                                              )
-                                            : T {};
+                    wp::assign(
+                        data(c),
+                        element_valid ? *reinterpret_cast<const T*>(
+                                            reinterpret_cast<const char*>(src.data.data) + base
+                                            + int64_t(col) * src.data.strides[last]
+                                        )
+                                      : T {}
+                    );
                 }
             }
             initialized = true;
@@ -2322,11 +2325,13 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
                             valid = false;
                     }
 
-                    data(i) = valid
-                        ? *reinterpret_cast<const T*>(
-                              reinterpret_cast<const char*>(src.data.data) + base_bytes + i * int64_t(byte_stride)
-                          )
-                        : T {};
+                    wp::assign(
+                        data(i),
+                        valid ? *reinterpret_cast<const T*>(
+                                    reinterpret_cast<const char*>(src.data.data) + base_bytes + i * int64_t(byte_stride)
+                                )
+                              : T {}
+                    );
                 }
             } else {
                 using Iter = tile_coord_iter_t<Shape>;
@@ -2345,9 +2350,13 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
                         }
                     }
 
-                    data(i) = valid
-                        ? *reinterpret_cast<const T*>(reinterpret_cast<const char*>(src.data.data) + iter.byte_offset)
-                        : T {};
+                    wp::assign(
+                        data(i),
+                        valid ? *reinterpret_cast<const T*>(
+                                    reinterpret_cast<const char*>(src.data.data) + iter.byte_offset
+                                )
+                              : T {}
+                    );
                     iter.advance(WP_TILE_BLOCK_DIM);
                 }
             }
@@ -5862,7 +5871,7 @@ inline CUDA_CALLABLE void tile_element_assign(TileA& dest, const Scalar& src, In
     auto coord = tile_coord_prefix<Rank>(indices...);
 
     if constexpr (NumIndices == Rank) {
-        dest.data(coord) = src;
+        wp::assign(dest.data(coord), src);
     } else if constexpr (is_vector<typename TileA::Type>::value && NumIndices == Rank + 1) {
         dest.data(coord)[tile_index_arg<Rank>(indices...)] = src;
     } else if constexpr (is_matrix<typename TileA::Type>::value && NumIndices == Rank + 1) {

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 import warp as wp
+import warp.experimental.build
 from warp.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -19,9 +20,9 @@ class Descriptor(ctypes.Structure):
     _fields_ = [("data", ctypes.c_void_p), ("bias", ctypes.c_int32)]
 
 
-wp.build_experimental.add_native_type(Descriptor, native_name="native_snapshot::Descriptor", initializer="bytes")
-wp.build_experimental.add_builtin(
-    "_snapshot_read", {"descriptor": Descriptor}, wp.int32, native_name="native_snapshot::read"
+wp.experimental.build.add_native_type(Descriptor, native_name="native_snapshot::Descriptor", initializer="bytes")
+snapshot_read = wp.experimental.build.add_builtin(
+    "snapshot_read", {"descriptor": Descriptor}, wp.int32, native_name="native_snapshot::read"
 )
 
 PREAMBLE = """
@@ -39,7 +40,7 @@ def make_snapshot_kernel(captured):
     def read(out: wp.array[wp.int32]):
         """Read a local copy without modifying the captured descriptor."""
         local = Descriptor(captured)
-        out[0] = wp._snapshot_read(local)
+        out[0] = snapshot_read(local)
 
     wp.set_module_options(
         {"extra_build_options": wp.ModuleBuildOptions(extra_cpu_preamble=PREAMBLE, extra_cuda_preamble=PREAMBLE)},
@@ -71,7 +72,7 @@ def test_native_snapshot_rejects_nontrivial_type(test, device):
     @wp.kernel(module="unique", enable_backward=False)
     def read(value: Descriptor, out: wp.array[wp.int32]):
         """Force native ABI checks by passing a descriptor to an external function."""
-        out[0] = wp._snapshot_read(value)
+        out[0] = snapshot_read(value)
 
     nontrivial = PREAMBLE.replace(
         "struct Descriptor { const int* data; int bias; };",
@@ -92,18 +93,17 @@ class FieldDescriptor(ctypes.Structure):
     _fields_ = [("data", ctypes.c_void_p), ("bias", ctypes.c_float)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     FieldDescriptor,
     native_name="external_framework::FieldDescriptor",
     fields={"bias": wp.float32},
     initializer="bytes",
 )
-read_field = wp.build_experimental.add_builtin(
+read_field = wp.experimental.build.add_builtin(
     "read_field",
     {"descriptor": FieldDescriptor, "index": wp.int32},
     wp.float32,
     native_name="external_framework::read_field",
-    scope=__name__,
 )
 
 FIELD_FACTORY_PREAMBLE = """
@@ -163,9 +163,9 @@ class PlainValue(ctypes.Structure):
     _fields_ = [("value", ctypes.c_int32)]
 
 
-wp.build_experimental.add_native_type(PlainValue, native_name="native_snapshot::PlainValue", initializer="bytes")
-wp.build_experimental.add_builtin(
-    "_snapshot_plain_read", {"value": PlainValue}, wp.int32, native_name="native_snapshot::plain_read"
+wp.experimental.build.add_native_type(PlainValue, native_name="native_snapshot::PlainValue", initializer="bytes")
+snapshot_plain_read = wp.experimental.build.add_builtin(
+    "snapshot_plain_read", {"value": PlainValue}, wp.int32, native_name="native_snapshot::plain_read"
 )
 
 
@@ -175,7 +175,7 @@ class SnapshotContainer(ctypes.Structure):
     _fields_ = [("descriptor", Descriptor)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     SnapshotContainer,
     native_name="native_snapshot::SnapshotContainer",
     fields={"descriptor": Descriptor},
@@ -192,7 +192,7 @@ def make_indirect_snapshot_kernel(captured, nested):
         @wp.func
         def consume(value: SnapshotContainer):
             """Read the descriptor embedded in the native aggregate."""
-            return wp._snapshot_read(value.descriptor)
+            return snapshot_read(value.descriptor)
 
         @wp.kernel(module="unique", enable_backward=False)
         def read(out: wp.array[wp.int32]):
@@ -204,7 +204,7 @@ def make_indirect_snapshot_kernel(captured, nested):
         @wp.func
         def consume():
             """Read a descriptor captured only by the called function."""
-            return wp._snapshot_read(captured)
+            return snapshot_read(captured)
 
         @wp.kernel(module="unique", enable_backward=False)
         def read(out: wp.array[wp.int32]):
@@ -256,7 +256,7 @@ def make_plain_value_kernel():
     def read(value: PlainValue, out: wp.array[wp.int32]):
         """Read an explicit local copy of a value-only native argument."""
         local = PlainValue(value)
-        out[0] = wp._snapshot_plain_read(local)
+        out[0] = snapshot_plain_read(local)
 
     preamble = """
 namespace native_snapshot {
@@ -280,7 +280,9 @@ def test_byte_initialized_type_argument_is_portable(test, device):
         wp.launch(read, dim=1, inputs=[PlainValue(17)], outputs=[output], device=device)
     with tempfile.TemporaryDirectory() as directory:
         path = str(Path(directory) / "ordinary_argument")
-        wp.capture_save(capture.graph, path, outputs={"out": output}, source_fallback=device.is_cuda)
+        wp.capture_save(
+            capture.graph, path, outputs={"out": output}, source_fallback=device.is_cuda and not wp.config.llvm_cuda
+        )
         loaded = wp.capture_load(path, device=device)
         wp.capture_launch(loaded)
         loaded.get_param("out", output)
@@ -293,14 +295,14 @@ class ReadOnlyValue(ctypes.Structure):
     _fields_ = [("value", ctypes.c_int32), ("bias", ctypes.c_int32)]
 
 
-wp.build_experimental.add_native_type(ReadOnlyValue, native_name="native_snapshot::ReadOnlyValue", initializer="bytes")
-read_readonly_value = wp.build_experimental.add_builtin(
+wp.experimental.build.add_native_type(ReadOnlyValue, native_name="native_snapshot::ReadOnlyValue", initializer="bytes")
+read_readonly_value = wp.experimental.build.add_builtin(
     "_snapshot_readonly_read", {"value": ReadOnlyValue}, wp.int32, native_name="native_snapshot::readonly_read"
 )
-bump_readonly_value = wp.build_experimental.add_builtin(
+bump_readonly_value = wp.experimental.build.add_builtin(
     "_snapshot_readonly_bump", {"value": wp.ref[ReadOnlyValue]}, None, native_name="native_snapshot::readonly_bump"
 )
-advance_readonly_value = wp.build_experimental.add_builtin(
+advance_readonly_value = wp.experimental.build.add_builtin(
     "_snapshot_readonly_advance",
     {"value": ReadOnlyValue},
     ReadOnlyValue,
@@ -330,13 +332,13 @@ class ReadOnlyBox(ctypes.Structure):
     _fields_ = [("payload", ReadOnlyValue), ("tag", ctypes.c_int32)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     ReadOnlyBox,
     native_name="native_snapshot::ReadOnlyBox",
     fields={"payload": ReadOnlyValue, "tag": wp.int32},
     initializer="aggregate",
 )
-make_readonly_value = wp.build_experimental.add_builtin(
+make_readonly_value = wp.experimental.build.add_builtin(
     "_snapshot_readonly_make",
     {"value": wp.int32, "calls": wp.ref[wp.int32]},
     ReadOnlyValue,
@@ -770,15 +772,15 @@ def test_captured_native_scalar_fields(test, device):
     class Scalars(ctypes.Structure):
         _fields_ = [("number", ctypes.c_double), ("index", ctypes.c_int64), ("handle", ctypes.c_uint64)]
 
-    wp.build_experimental.add_native_type(
+    wp.experimental.build.add_native_type(
         Scalars,
         native_name="native_capture::Scalars",
         fields={"number": wp.float64, "index": wp.int64, "handle": wp.handle},
         initializer="aggregate",
     )
     for dtype in (wp.float32, wp.float64, wp.int32, wp.int64, wp.uint64):
-        kind = wp.build_experimental.add_builtin(
-            "captured_scalar_kind", {"value": dtype}, int, native_name="native_capture::kind", scope=__name__
+        kind = wp.experimental.build.add_builtin(
+            "captured_scalar_kind", {"value": dtype}, int, native_name="native_capture::kind"
         )
     captured = Scalars(1.0000000000001, (1 << 40) + 3, (1 << 63) + 7)
 
@@ -856,16 +858,12 @@ def test_equivalent_native_adapters(test, device):
         (FirstOuter, "equivalent_adapters::Outer"),
         (SecondOuter, "equivalent_adapters::Outer"),
     ):
-        wp.build_experimental.add_native_type(dtype, native_name=native_name, fields="auto", initializer="aggregate")
+        wp.experimental.build.add_native_type(dtype, native_name=native_name, fields="auto", initializer="aggregate")
 
-    read = wp.build_experimental.add_builtin(
-        "read", {"value": First}, int, native_name="equivalent_adapters::read", scope=__name__
-    )
+    read = wp.experimental.build.add_builtin("read", {"value": First}, int, native_name="equivalent_adapters::read")
     test.assertIs(
         read,
-        wp.build_experimental.add_builtin(
-            "read", {"value": Second}, int, native_name="equivalent_adapters::read", scope=__name__
-        ),
+        wp.experimental.build.add_builtin("read", {"value": Second}, int, native_name="equivalent_adapters::read"),
     )
 
     @wp.struct
@@ -924,7 +922,7 @@ class TestExternalNativeValues(unittest.TestCase):
             def __eq__(self, other):
                 return self.code == other
 
-        wp.build_experimental.add_native_type(Value, native_name="equivalent_adapters::NumericValue", fields="auto")
+        wp.experimental.build.add_native_type(Value, native_name="equivalent_adapters::NumericValue", fields="auto")
         values = wp.empty(1, dtype=Value, device="cpu")
         values.fill_(Value(0, 17))
         self.assertEqual(values.list()[0].payload, 17)
@@ -944,7 +942,7 @@ class TestExternalNativeValues(unittest.TestCase):
             _fields_ = [("data", ctypes.POINTER(ctypes.c_int32))]
 
         for dtype, name in ((First, "Pointer"), (Second, "Pointer"), (Unrelated, "Unrelated")):
-            wp.build_experimental.add_native_type(dtype, native_name=f"equivalent_adapters::{name}")
+            wp.experimental.build.add_native_type(dtype, native_name=f"equivalent_adapters::{name}")
 
         @wp.struct
         class Holder:

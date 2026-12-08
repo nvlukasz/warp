@@ -2496,6 +2496,7 @@ class Adjoint:
 
         # recorded at call sites for ModuleBuilder's post-build propagation passes
         adj.called_user_functions = {}
+        adj.explicit_grad_targets = set()
 
         # Exact launch metadata derived from calls reached by this build.
         adj.uses_tid = False
@@ -3527,6 +3528,8 @@ class Adjoint:
         """Lower builtin storage writes through the common native value-transfer rule."""
         if not func.is_builtin() or func.key not in ("assign", "store", "array_store"):
             return None
+        if func.key == "assign" and len(args) != 2:
+            return None
         if not type_requires_native_copy(args[-1].type):
             return None
         expressions = adj.format_args("var", args)
@@ -3649,6 +3652,7 @@ class Adjoint:
 
         # Ensure the function is built so its adjoint code exists.
         if not func.is_builtin():
+            adj.explicit_grad_targets.add(func)
             # Force adjoint code generation for the function.
             func.adj.force_adjoint_codegen = True
             if adj.builder is not None:
@@ -4296,7 +4300,11 @@ class Adjoint:
                         field_type = field.type if field is not None else None
                         if field_type is warp._src.types.handle:
                             field_type = warp._src.types.uint64
-                        if field_type in warp._src.types.scalar_and_bool_types:
+                        if field_type is warp._src.types.float16:
+                            value = field_type(half_bits_to_float(value))
+                        elif field_type is warp._src.types.bfloat16:
+                            value = field_type(bfloat16_bits_to_float(value))
+                        elif field_type in warp._src.types.scalar_and_bool_types:
                             # ctypes unwraps scalar fields to Python values; retain the declared native type.
                             value = field_type(getattr(value, "value", value))
                         return adj.add_constant(value)

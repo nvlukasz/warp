@@ -3184,6 +3184,7 @@ class ModuleHasher:
     # Bump when cached module metadata gains fields required for safe execution
     # or export. Older artifacts then rebuild without user cache maintenance.
     METADATA_VERSION = 1
+    METADATA_VERSION_KEY = "_warp_metadata_version"
 
     def __init__(self, kernels, options):
         # Hashing another block-size variant can change the shared Kernel.hash
@@ -3862,10 +3863,13 @@ class ModuleBuilder:
             for callee in adj.called_user_functions
             for function in (callee, callee.custom_grad_func, callee.custom_replay_func)
             if function is not None
+        ) or any(
+            ModuleBuilder._uses_native_byte_snapshots((callee.custom_grad_func or callee).adj, visited)
+            for callee in adj.explicit_grad_targets
         )
 
     def build_meta(self):
-        meta = {}
+        meta = {ModuleHasher.METADATA_VERSION_KEY: ModuleHasher.METADATA_VERSION}
 
         for kernel in self.kernels:
             forward_name = warp._src.codegen.cuda_kernel_forward_name(kernel)
@@ -5143,13 +5147,21 @@ class Module:
 
         # Skip compilation if the binary and metadata are already cached
         # (forced rebuild when verifying autograd array access)
+        meta_path = os.path.join(output_dir, self._get_meta_name(block_dim=active_block_dim))
         if (
             warp.config.cache_kernels
             and not options.get("verify_autograd_array_access", False)
             and os.path.exists(os.path.join(output_dir, output_name))
-            and os.path.exists(os.path.join(output_dir, self._get_meta_name(block_dim=active_block_dim)))
+            and os.path.exists(meta_path)
         ):
-            return False
+            if not options["strip_hash"]:
+                return False
+            try:
+                with open(meta_path) as file:
+                    if json.load(file).get(ModuleHasher.METADATA_VERSION_KEY) == ModuleHasher.METADATA_VERSION:
+                        return False
+            except (OSError, ValueError):
+                pass
 
         # Python codegen window -- runs serialised under ``_codegen_lock``
         # inside ``_run_codegen``. Snapshots all builder state needed by
@@ -5166,8 +5178,6 @@ class Module:
         except Exception as e:
             self._record_build_failure(device, is_cpu, active_block_dim, e)
             raise
-
-        meta_path = os.path.join(output_dir, self._get_meta_name(block_dim=active_block_dim))
 
         build_dir = os.path.normpath(output_dir) + f"_p{os.getpid()}_t{threading.get_ident()}"
 
