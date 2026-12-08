@@ -1014,7 +1014,7 @@ Limits when differentiating native value types
 Explicit Native Methods
 -----------------------
 
-Use :func:`warp.build_experimental.add_method` to expose a native operation as
+Use :func:`warp.experimental.build.add_method` to expose a native operation as
 ``value.method(...)`` in kernels. This is explicit syntax for a registered C++
 free-function wrapper; Warp does not discover C++ methods or implement Python
 inheritance, virtual dispatch, or operator overloads.

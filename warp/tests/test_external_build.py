@@ -1398,8 +1398,9 @@ class TestExternalBuild(unittest.TestCase):
         from warp._src import external_build  # noqa: PLC0415
 
         self.assertIs(warp.experimental.build.add_builtin, external_build.add_builtin)
+        self.assertIs(warp.experimental.build.add_method, external_build.add_method)
         self.assertIs(warp.experimental.build.add_native_type, external_build.add_native_type)
-        self.assertEqual(warp.experimental.build.__all__, ["add_builtin", "add_native_type"])
+        self.assertEqual(warp.experimental.build.__all__, ["add_builtin", "add_method", "add_native_type"])
 
     def test_deprecated_build_experimental_attribute(self):
         saved_verbose = wp.config.verbose_warnings
