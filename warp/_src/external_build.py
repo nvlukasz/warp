@@ -97,7 +97,6 @@ def _signature_contract(input_types: _Mapping[str, type], value_type: type | Non
     return inputs, _type_contract_code(value_type)
 
 
-@_synchronized(_codegen_lock)
 def add_builtin(
     name: str,
     input_types: _Mapping[str, type] | None = None,
@@ -202,63 +201,64 @@ def add_builtin(
     if not isinstance(native_name, str) or not _NATIVE_NAME_RE.fullmatch(native_name):
         raise ValueError(f"native_name must be a qualified C++ identifier, got {native_name!r}")
 
-    canonical_input_types = {param: _type_to_warp(dtype) for param, dtype in input_types.items()}
-    canonical_value_type = _type_to_warp(value_type) if value_type is not None else None
-    if is_differentiable and any(_is_reference(dtype) for dtype in canonical_input_types.values()):
-        raise ValueError(
-            "Differentiable external functions with wp.ref[T] inputs require a @wp.func_grad/@wp.func_replay wrapper"
-        )
-    signature = _signature_contract(canonical_input_types, canonical_value_type)
-    dispatch_types = tuple(_type_contract_code(_strip_reference(dtype)) for dtype in canonical_input_types.values())
-    namespace, native_func = _split_native_name(native_name)
-    external_contract = (signature, namespace, native_func, is_differentiable, adjoint_uses_forward_output)
-
-    existing = _builtin_functions.get(registration_key)
-    if existing is not None:
-        for overload in existing.overloads:
-            overload_signature = _signature_contract(overload.input_types, overload.value_type)
-            overload_dispatch_types = tuple(
-                _type_contract_code(_strip_reference(dtype)) for dtype in overload.input_types.values()
+    with _codegen_lock:
+        canonical_input_types = {param: _type_to_warp(dtype) for param, dtype in input_types.items()}
+        canonical_value_type = _type_to_warp(value_type) if value_type is not None else None
+        if is_differentiable and any(_is_reference(dtype) for dtype in canonical_input_types.values()):
+            raise ValueError(
+                "Differentiable external functions with wp.ref[T] inputs require a @wp.func_grad/@wp.func_replay wrapper"
             )
-            if overload_dispatch_types == dispatch_types:
-                if (
-                    overload_signature == signature
-                    and getattr(overload, "_external_builtin_contract", None) == external_contract
-                    and overload.namespace == namespace
-                    and overload.native_func == native_func
-                ):
-                    overload._external_builtin_contract = external_contract
-                    existing._has_external_builtin_contract = True
-                    return existing
-                raise RuntimeError(
-                    f"Cannot register conflicting external builtin overload '{registration_key}' "
-                    f"with input types {canonical_input_types!r}"
-                )
+        signature = _signature_contract(canonical_input_types, canonical_value_type)
+        dispatch_types = tuple(_type_contract_code(_strip_reference(dtype)) for dtype in canonical_input_types.values())
+        namespace, native_func = _split_native_name(native_name)
+        external_contract = (signature, namespace, native_func, is_differentiable, adjoint_uses_forward_output)
 
-    _add_builtin(
-        registration_key,
-        input_types=canonical_input_types,
-        value_type=canonical_value_type,
-        doc=doc,
-        namespace=namespace,
-        export=False,
-        hidden=True,
-        is_differentiable=is_differentiable,
-        require_original_output_arg=adjoint_uses_forward_output,
-        native_func=native_func,
-    )
-    function = _builtin_functions[registration_key]
-    for overload in function.overloads:
-        if (
-            _signature_contract(overload.input_types, overload.value_type) == signature
-            and overload.namespace == namespace
-            and overload.native_func == native_func
-        ):
-            overload._external_builtin_contract = external_contract
-            function._has_external_builtin_contract = True
-            break
-    _invalidate_external_registration(function, name=registration_key)
-    return function
+        existing = _builtin_functions.get(registration_key)
+        if existing is not None:
+            for overload in existing.overloads:
+                overload_signature = _signature_contract(overload.input_types, overload.value_type)
+                overload_dispatch_types = tuple(
+                    _type_contract_code(_strip_reference(dtype)) for dtype in overload.input_types.values()
+                )
+                if overload_dispatch_types == dispatch_types:
+                    if (
+                        overload_signature == signature
+                        and getattr(overload, "_external_builtin_contract", None) == external_contract
+                        and overload.namespace == namespace
+                        and overload.native_func == native_func
+                    ):
+                        overload._external_builtin_contract = external_contract
+                        existing._has_external_builtin_contract = True
+                        return existing
+                    raise RuntimeError(
+                        f"Cannot register conflicting external builtin overload '{registration_key}' "
+                        f"with input types {canonical_input_types!r}"
+                    )
+
+        _add_builtin(
+            registration_key,
+            input_types=canonical_input_types,
+            value_type=canonical_value_type,
+            doc=doc,
+            namespace=namespace,
+            export=False,
+            hidden=True,
+            is_differentiable=is_differentiable,
+            require_original_output_arg=adjoint_uses_forward_output,
+            native_func=native_func,
+        )
+        function = _builtin_functions[registration_key]
+        for overload in function.overloads:
+            if (
+                _signature_contract(overload.input_types, overload.value_type) == signature
+                and overload.namespace == namespace
+                and overload.native_func == native_func
+            ):
+                overload._external_builtin_contract = external_contract
+                function._has_external_builtin_contract = True
+                break
+        _invalidate_external_registration(function, name=registration_key)
+        return function
 
 
 @_synchronized(_codegen_lock)
@@ -318,7 +318,7 @@ def add_method(
         {"self": receiver_type, **input_types},
         value_type,
         native_name=native_name,
-        scope=f"_warp_native_methods.t{ctype._wp_native_type_.type_code}",
+        module=f"_warp_native_methods.t{ctype._wp_native_type_.type_code}",
         doc=doc,
     )
     info = ctype._wp_native_type_
