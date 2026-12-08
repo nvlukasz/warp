@@ -23,24 +23,24 @@ from pathlib import Path
 import numpy as np
 
 import warp as wp
+import warp.experimental.build
 
 
 class Config(ctypes.Structure):
     _fields_ = [("scale", ctypes.c_float), ("offset", ctypes.c_float)]
 
 
-wp.build_experimental.add_native_type(
+wp.experimental.build.add_native_type(
     Config,
     native_name="example_addon::Config",
     fields="auto",
     initializer="aggregate",
 )
-transform = wp.build_experimental.add_builtin(
+transform = wp.experimental.build.add_builtin(
     "transform",
     {"config": Config, "value": wp.float32},
     wp.float32,
     native_name="example_addon::transform",
-    scope=__name__,
 )
 
 
