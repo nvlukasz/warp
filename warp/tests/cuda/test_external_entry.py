@@ -25,7 +25,7 @@ class NativeArguments(ctypes.Structure):
 
 
 wp.experimental.build.add_native_type(NativeArguments, native_name="external_entry::Arguments")
-native_scale = wp.experimental.build.add_builtin(
+scale_native_arguments = wp.experimental.build.add_builtin(
     "native_scale", {"arguments": NativeArguments}, native_name="external_entry::native_scale"
 )
 
@@ -135,7 +135,7 @@ def test_external_driver_launch_native_argument(test, device):
     @wp.kernel(module="unique", name="external_native_scale", entry_point_abi="external", enable_backward=False)
     def native_scale(arguments: NativeArguments):
         """Update native memory using the declared descriptor argument."""
-        native_scale(arguments)
+        scale_native_arguments(arguments)
 
     wp.set_module_options(wp.get_module_options(scale.module), module=native_scale.module)
     arguments = NativeArguments(values.ptr, 2, 2)
