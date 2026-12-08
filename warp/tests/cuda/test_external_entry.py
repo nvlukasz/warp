@@ -149,7 +149,7 @@ def test_external_block_dim(test, device):
     @wp.kernel(module="unique", name="external_block_size", entry_point_abi="external", enable_backward=False)
     def block_size(address: wp.uint64):
         """Scale native memory by the total physical thread count."""
-        wp._external_entry_scale(address, wp.block_dim())
+        external_scale(address, wp.block_dim())
 
     wp.set_module_options(wp.get_module_options(scale.module), module=block_size.module)
     for block in ((8, 1, 1), (4, 2, 1), (2, 2, 2)):
