@@ -2123,9 +2123,12 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
                     }
 
                     if (valid)
-                        *reinterpret_cast<T*>(
-                            reinterpret_cast<char*>(dest.data.data) + base_bytes + i * int64_t(byte_stride)
-                        ) = data(i);
+                        wp::assign(
+                            *reinterpret_cast<T*>(
+                                reinterpret_cast<char*>(dest.data.data) + base_bytes + i * int64_t(byte_stride)
+                            ),
+                            data(i)
+                        );
                 }
             } else {
                 using Iter = tile_coord_iter_t<Shape>;
@@ -2145,7 +2148,9 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
                     }
 
                     if (valid)
-                        *reinterpret_cast<T*>(reinterpret_cast<char*>(dest.data.data) + iter.byte_offset) = data(i);
+                        wp::assign(
+                            *reinterpret_cast<T*>(reinterpret_cast<char*>(dest.data.data) + iter.byte_offset), data(i)
+                        );
                     iter.advance(WP_TILE_BLOCK_DIM);
                 }
             }
@@ -2650,11 +2655,11 @@ template <typename T, typename Shape, typename Strides, bool RequiresGrad> inlin
 #endif  // FP_CHECK
 
 
-    if (RequiresGrad) {
+    if constexpr (RequiresGrad) {
         grad = (T*)tile_shared_storage_t::alloc(size * sizeof(T));
 
         for (int i = WP_TILE_THREAD_IDX; i < size; i += WP_TILE_BLOCK_DIM)
-            grad[i] = T {};
+            wp::assign(grad[i], T {});
 
         WP_TILE_SYNC();
     }

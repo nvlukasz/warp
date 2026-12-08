@@ -766,6 +766,27 @@ def test_native_struct_tile_sum(test, device):
             test.assertEqual(output.numpy()["weight"].tolist(), [2080.0])
 
 
+def test_nonassignable_tile_transfer(test, device):
+    """Load, update, and store tile elements containing a C++ const member."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def transfer(src: wp.array[ReadOnlyHolder], replacement: ReadOnlyHolder, out: wp.array[ReadOnlyHolder]):
+        tile = wp.tile_load(src, shape=4, storage="shared")
+        tile[0] = replacement
+        wp.tile_store(out, tile)
+
+    options = wp.ModuleBuildOptions(extra_cpu_preamble=READONLY_PREAMBLE, extra_cuda_preamble=READONLY_PREAMBLE)
+    wp.set_module_options({"extra_build_options": options}, module=transfer.module)
+    row = ReadOnlyHolder()
+    row.payload, row.weight = ReadOnlyValue(2, 0), 2.0
+    replacement = ReadOnlyHolder()
+    replacement.payload, replacement.weight = ReadOnlyValue(8, 1), 8.0
+    source = wp.array([row] * 4, dtype=ReadOnlyHolder, device=device)
+    result = wp.empty_like(source)
+    wp.launch_tiled(transfer, dim=1, inputs=[source, replacement], outputs=[result], device=device, block_dim=32)
+    test.assertEqual(result.numpy()["weight"].tolist(), [8.0, 2.0, 2.0, 2.0])
+
+
 def test_captured_native_scalar_fields(test, device):
     """Preserve scalar types and values through direct capture and local copies."""
 
@@ -1003,6 +1024,7 @@ for test_function in (
     test_native_value_gradient_tuple,
     test_native_value_custom_adjoint,
     test_native_struct_tile_sum,
+    test_nonassignable_tile_transfer,
     test_native_value_transfers,
     test_native_value_storage,
     test_native_value_indexed_storage,
