@@ -58,9 +58,7 @@ add_counter = wp.experimental.build.add_method(
 wp.experimental.build.add_method(
     Counter, "add", {"amount": float}, native_name="warp_methods::add_float", mutates_self=True
 )
-make_counter = wp.experimental.build.add_builtin(
-    "make", {"value": int}, Counter, native_name="warp_methods::make"
-)
+make_counter = wp.experimental.build.add_builtin("make", {"value": int}, Counter, native_name="warp_methods::make")
 
 _CONSTANT = Counter(19)
 _PREAMBLE = """

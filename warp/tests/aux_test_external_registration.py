@@ -46,12 +46,8 @@ wp.experimental.build.add_native_type(
 read_amount = wp.experimental.build.add_method(
     Counter, "read_amount", {"amount": int}, int, native_name="registration::read_amount"
 )
-scoped = wp.experimental.build.add_builtin(
-    "read", {"amount": int}, int, native_name="registration::scalar"
-)
-make_counter = wp.experimental.build.add_builtin(
-    "make", {"value": int}, Counter, native_name="registration::make"
-)
+scoped = wp.experimental.build.add_builtin("read", {"amount": int}, int, native_name="registration::scalar")
+make_counter = wp.experimental.build.add_builtin("make", {"value": int}, Counter, native_name="registration::make")
 _PREAMBLE = """
 namespace registration {
 struct Counter { int value; };
@@ -98,10 +94,10 @@ def register():
     wp.experimental.build.add_method(
         Counter, "read_amount", {"amount": float}, int, native_name=f"registration::read_float{suffix}"
     )
+    wp.experimental.build.add_builtin("read", {"amount": float}, int, native_name=f"registration::scalar_float{suffix}")
     wp.experimental.build.add_builtin(
-        "read", {"amount": float}, int, native_name=f"registration::scalar_float{suffix}"
+        "sin", {"value": int}, int, native_name=f"registration::sine{suffix}", is_global=True
     )
-    wp.experimental.build.add_builtin("sin", {"value": int}, int, native_name=f"registration::sine{suffix}", is_global=True)
     wp.experimental.build.add_builtin(
         "_registration_first", {"value": int}, int, native_name=f"registration::sine{suffix}", is_global=True
     )
@@ -239,9 +235,7 @@ def main():
     wp.experimental.build.add_native_type(
         Counter, native_name="registration::Counter", fields={"value": int}, initializer="aggregate"
     )
-    wp.experimental.build.add_builtin(
-        "unrelated", {"amount": int}, int, native_name="registration::scalar"
-    )
+    wp.experimental.build.add_builtin("unrelated", {"amount": int}, int, native_name="registration::scalar")
     for registration, args, kwargs in (
         (
             wp.experimental.build.add_method,
