@@ -1,6 +1,6 @@
 # Neon/XLB external-source preview
 
-This branch contains the Warp external-source stack (MR2–9 on `c19c66245`, with MR1 already merged) and the matching Neon consumer under `partner/neon`. Clone this branch to get the native headers, Python bindings, Neon runtime source, and consumer tests together. CMake fetches Neon's normal upstream build dependencies.
+This branch contains the Warp external-source stack (MR3–9 on `90dc0e676`, which includes MR1 and MR2) and the matching Neon consumer under `partner/neon`. Clone this branch to get the native headers, Python bindings, Neon runtime source, and consumer tests together. CMake fetches Neon's normal upstream build dependencies.
 
 The Neon source comes from the migrated revision `d9b749122420b23c27420392b39f80aa728e84cf`, based on Autodesk/Neon `v0.5.2a3`. The preview includes Neon's license and keeps the original source layout. The old Warp submodule and unrelated gallery media are omitted.
 
@@ -10,7 +10,7 @@ Use a CUDA-capable machine with a compatible toolkit, driver, C++ compiler with 
 
 ```bash
 preview_root="$PWD"
-uv venv --python 3.12 .venv
+uv venv .venv
 source .venv/bin/activate
 uv pip install numpy nvtx
 python build_lib.py
@@ -42,4 +42,6 @@ Rerun the unittest command with the same cache paths to exercise a warm cache. F
 - The [container](neon/py/neon/container.py) shows how Neon compiles a Warp kernel and launches the exported CUDA entry point.
 - The [integration tests](neon/py/tests/test_public_warp_integration.py) cover descriptor lifetime, captures, and repeatable registration.
 
-The bundled Python suite contains Lukasz's 23 original Neon cases and five additional migration regressions. XLB application tests and multi-GPU Neon require separate validation.
+The bundled Python suite contains Lukasz's 23 original Neon cases and five additional migration regressions. All 28 pass on one RTX 5090 with cold and warm caches.
+
+XLB callers that use `wp.neon_*` need to import Neon and call the corresponding `neon.ops.neon_*` handles. A dense D3Q19 equilibrium step passed on one GPU after this migration in a local checkout of `massimim/XLB@13322f811`. XLB multi-resolution applications and multi-GPU Neon remain unverified.

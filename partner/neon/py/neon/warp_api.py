@@ -31,7 +31,7 @@ def add_builtin(name, *, input_types, value_type, is_differentiable=False, doc="
         input_types,
         value_type,
         native_name=f"neon_warp::{name}",
-        scope=ops,
+        module=ops,
         doc=doc,
     )
     setattr(ops, name, function)
