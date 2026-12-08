@@ -415,7 +415,7 @@ def test_portable_source_rejected(test, device):
     wp.set_module_options({"extra_build_options": _header_options(3)}, module=captured.module)
     output = wp.empty(1, dtype=int, device=device)
     wp.load_module(module=captured.module, device=device)
-    with wp.ScopedCapture(device=device, apic=True) as capture:
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
         wp.launch(captured, dim=1, outputs=[output], device=device)
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "capture")
